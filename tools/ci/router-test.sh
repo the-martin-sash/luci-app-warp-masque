@@ -155,7 +155,7 @@ best=$(sed -n 's/^ *"endpoint": "\(.*\)",*/\1/p' /tmp/result.json | head -n 1)
 [ -n "$best" ] || best=162.159.198.1:443
 echo "best: $best"
 
-grep -E '^(SNI|scanning)' /tmp/warp-masque-state/scan.log
+grep -E 'endpoints work|scanning with' /tmp/warp-masque-state/scan.log
 sni=$(sed -n 's/^\t"sni": "\(.*\)",*/\1/p' /tmp/result.json | head -n 1)
 grep -q "scanning with SNI $sni\$" /tmp/warp-masque-state/scan.log && [ -n "$sni" ] || fail "sni-auto: the result names SNI '$sni'"
 
@@ -271,11 +271,12 @@ wait_link() {
 	done
 	return 1
 }
-# Packets vanish without an error, like on a filtering network.
-block() { nft add rule inet wmtest out ip daddr 162.159.198.0/23 meta l4proto "$1" drop; }
+# The answers vanish, like on a filtering network. Not the outgoing packets: for
+# those the kernel tells the sender at once.
+block() { nft add rule inet wmtest in ip saddr 162.159.198.0/23 meta l4proto "$1" drop; }
 
 step "QUIC gets blocked while the tunnel is up: over to HTTP/2 by itself"
-nft add table inet wmtest && nft add chain inet wmtest out '{ type filter hook output priority 0; }' || fail "nft does not work here"
+nft add table inet wmtest && nft add chain inet wmtest in '{ type filter hook input priority 0; }' || fail "nft does not work here"
 ubus call $OBJ ifaceApply '{"endpoint":"162.159.198.1:443","transport":"h3","sni":"","pq":false,"ipv6":false,"fallback":true}' >/dev/null
 sleep 2
 wait_link connected 60 || fail "block: no connection to begin with"
