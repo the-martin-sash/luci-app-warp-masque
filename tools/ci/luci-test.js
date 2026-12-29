@@ -36,7 +36,7 @@ assert.ok(p.isVirtual() && p.isFloating() && p.containsDevice('masque'));
 const opts = {};
 const s = { taboption(tab, cls, name) { return opts[name] = { tab, cls, name, value() {}, depends(o, v) { this.dep = [ o, v ]; } }; } };
 p.renderFormOptions(s);
-assert.deepStrictEqual(Object.keys(opts), [ 'endpoint', 'transport', '_h2note', 'sni', 'ipv6', 'pq', 'mtu' ]);
+assert.deepStrictEqual(Object.keys(opts), [ 'endpoint', 'transport', '_h2note', 'sni', 'ipv6', 'pq', 'fallback', 'mtu' ]);
 assert.deepStrictEqual(opts._h2note.dep, [ 'transport', 'h2' ]);
 assert.deepStrictEqual(opts.endpoint.cfgvalue('masque'), [ '162.159.198.1:443', '162.159.199.2:500' ]);
 opts.endpoint.write('masque', [ '162.159.199.1:443', '[2606:4700:103::1]:443' ]);
@@ -50,6 +50,7 @@ for (const bad of [ '1.2.3.4', '1.2.3.400:443', 'example.com:443', '1.2.3.4:0', 
 const dr = s.taboption('advanced', form.Flag, 'defaultroute');
 assert.strictEqual(dr.cfgvalue('masque'), '0', 'no default route unless asked for');
 assert.strictEqual(dr.rmempty, false);
+assert.strictEqual(opts.fallback.default, '1', 'an absent option means on, as in masque.sh');
 conf.defaultroute = '1';
 assert.strictEqual(dr.cfgvalue('masque'), '1');
 

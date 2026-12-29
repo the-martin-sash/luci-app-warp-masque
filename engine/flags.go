@@ -66,6 +66,9 @@ type options struct {
 	tg           bool
 	tgOnly       bool
 	youtube      bool
+	sniAuto      bool
+	fallback     bool
+	stateFile    string
 	siteList     string
 	sites        []string
 	jsonOut      bool
@@ -123,6 +126,7 @@ var (
 
 	masqueGroup = flagGroup{"MASQUE", []flagSpec{
 		{"", "masque-sni", "HOST", "SNI to present to the MASQUE endpoint; a different name often gets through DPI"},
+		{"", "sni-auto", "", "before the scan, find the SNI that works on most endpoints: -masque-sni if given, then " + strings.Join(russianSNIs, ", ") + " and the default"},
 		{"", "masque-attempts", "N", "how many times to re-check a failing MASQUE endpoint before calling it dead"},
 		{"", "masque-pq", "", "offer the post-quantum key exchange (X25519MLKEM768); off by default, P-256 fits in one packet"},
 	}}
@@ -136,6 +140,8 @@ var (
 		{"", "hook", "FILE", "program run once after the first connection (netifd uses it to report the interface)"},
 		{"", "masque-sni", "HOST", "SNI to present to the MASQUE endpoint"},
 		{"", "masque-pq", "", "offer the post-quantum key exchange; off by default"},
+		{"", "fallback", "", "when none of the endpoints works, try other ports, HTTP/2 or HTTP/3 and another SNI"},
+		{"", "state", "FILE", "keep the state of the connection in this file, as JSON"},
 	}}
 
 	protoGroup = flagGroup{"Protocol", []flagSpec{
@@ -294,6 +300,7 @@ func setupScanFlags(fs *flag.FlagSet, o *options) {
 	fs.BoolVar(&o.tg, "tg", false, "")
 	fs.BoolVar(&o.tgOnly, "tg-only", false, "")
 	fs.BoolVar(&o.youtube, "youtube", false, "")
+	fs.BoolVar(&o.sniAuto, "sni-auto", false, "")
 	fs.StringVar(&o.siteList, "site", "", "")
 	fs.BoolVar(&o.jsonOut, "json", false, "")
 	fs.StringVar(&o.progressFile, "progress", "", "")
@@ -365,6 +372,8 @@ func setupTunnelFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.tunDev, "dev", defaultTunDev, "")
 	fs.IntVar(&o.mtu, "mtu", 0, "")
 	fs.StringVar(&o.hook, "hook", "", "")
+	fs.BoolVar(&o.fallback, "fallback", false, "")
+	fs.StringVar(&o.stateFile, "state", "", "")
 	fs.StringVar(&masqueSNI, "masque-sni", masqueDefaultSNI, "")
 	fs.BoolVar(&masquePQ, "masque-pq", false, "")
 }

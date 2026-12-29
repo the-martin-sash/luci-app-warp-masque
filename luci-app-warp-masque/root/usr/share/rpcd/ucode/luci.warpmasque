@@ -24,6 +24,8 @@ const LOG = RUNDIR + '/scan.log';
 const REG_LOG = RUNDIR + '/register.log';
 const REG_MARK = RUNDIR + '/registering';
 const RPC_LOG = RUNDIR + '/rpc.log';
+// Written by the engine: whether data gets through right now.
+const TUN_STATE = RUNDIR + '/tunnel-masque.json';
 
 // The interface and its firewall zone. Not "warp": Routerich's own packages
 // (RR WARP Scanner, ZeroBlock) use that name for their AmneziaWG interface.
@@ -37,6 +39,8 @@ const DEFAULT_ENDPOINT_H2 = '162.159.198.2:443,162.159.199.2:443';
 const DEFAULTS = {
 	proto: 'masque',     // masque (HTTP/3) or masque-h2 (HTTP/2)
 	sni: '',             // empty: the engine default
+	sni_auto: 1,         // find a working SNI before the scan
+	fallback: 1,         // the interface may move to another port or protocol
 	pq: 0,               // post-quantum key exchange; off = P-256
 	ipv6: 0,             // the account's IPv6 address on the interface
 	ipv6_pool: 0,        // scan the IPv6 MASQUE addresses
@@ -50,7 +54,7 @@ const DEFAULTS = {
 	sites: '',           // up to SITES_MAX names, comma separated
 };
 const SETTING_KEYS = ['proto', 'sni', 'pq', 'ipv6', 'ipv6_pool', 'timeout', 'jobs',
-	'sample', 'port', 'tg', 'tun_ping', 'yt', 'sites'];
+	'sample', 'port', 'tg', 'tun_ping', 'yt', 'sites', 'sni_auto', 'fallback'];
 const SITES_MAX = 3;
 const ENDPOINTS_MAX = 3;
 
@@ -204,6 +208,9 @@ function register_log() {
 function delete_account() {
 	if (register_running()) return { error: 'registration is running' };
 	try { unlink(ACCOUNT); } catch (e) {}
+	// The tunnel read the account when it started and would go on using it.
+	if (command('uci -q get network.' + IFACE + '.proto') == 'masque')
+		command('ifdown ' + IFACE + ' >/dev/null 2>&1');
 	rpclog('deleteAccount', '');
 	return { deleted: true };
 }
@@ -252,6 +259,8 @@ function save_opts(req) {
 	if (a.tg != null) m.tg = a.tg ? 1 : 0;
 	if (a.tun_ping != null) m.tun_ping = a.tun_ping ? 1 : 0;
 	if (a.yt != null) m.yt = a.yt ? 1 : 0;
+	if (a.sni_auto != null) m.sni_auto = a.sni_auto ? 1 : 0;
+	if (a.fallback != null) m.fallback = a.fallback ? 1 : 0;
 	if (a.sites != null) {
 		const list = split_list(a.sites);
 		if (length(list) > SITES_MAX) return { error: 'too many sites: at most ' + SITES_MAX };
@@ -275,6 +284,8 @@ function save_opts(req) {
 		',"tg":' + m.tg +
 		',"tun_ping":' + m.tun_ping +
 		',"yt":' + m.yt +
+		',"sni_auto":' + m.sni_auto +
+		',"fallback":' + m.fallback +
 		',"sites":"' + json_escape(m.sites) + '"' +
 		'}';
 	try { writefile(SETTINGS, body); } catch (e) { return { error: 'cannot write settings: ' + e }; }
@@ -312,6 +323,7 @@ function scan_start() {
 	if (length(s.sites)) cmd += ' --site ' + shellquote(s.sites);
 	if (length(s.sni)) cmd += ' --masque-sni ' + shellquote(s.sni);
 	if (s.pq) cmd += ' --masque-pq';
+	if (s.sni_auto) cmd += ' --sni-auto';
 	cmd += ' > ' + RESULT + ' 2>> ' + LOG;
 
 	const alive = spawn(cmd, PIDFILE);
@@ -371,6 +383,7 @@ function scan_result() {
 		probed: d.probed ?? 0,
 		tg_total: d.tg_total ?? 5,
 		proto: d.proto ?? '',
+		sni: d.sni ?? '',
 		error_text: d.error ?? '',
 		saved: !fresh,
 	};
@@ -427,6 +440,10 @@ function ensure_zone() {
 			command('uci -q set firewall.' + fwd + '.dest=' + ZONE);
 		}
 	}
+	// Zones made before 0.1.5 lack it: without it IPv6 of LAN devices would enter
+	// the tunnel with their own addresses and get no answer.
+	if (!length(command('uci -q get firewall.' + sec + '.masq6')))
+		command('uci -q set firewall.' + sec + '.masq6=1');
 	const nets = command('uci -q get firewall.' + sec + '.network');
 	if (index(' ' + nets + ' ', ' ' + IFACE + ' ') < 0)
 		command('uci -q add_list firewall.' + sec + '.network=' + IFACE);
@@ -463,6 +480,7 @@ function iface_apply(req) {
 	else command('uci -q delete ' + i + '.sni');
 	command('uci -q set ' + i + '.pq=' + (a.pq ? '1' : '0'));
 	command('uci -q set ' + i + '.ipv6=' + (a.ipv6 ? '1' : '0'));
+	command('uci -q set ' + i + '.fallback=' + ((a.fallback == null || a.fallback) ? '1' : '0'));
 	if (!length(command('uci -q get ' + i + '.mtu'))) command('uci -q set ' + i + '.mtu=1280');
 	command('uci -q set ' + i + '.auto=1');
 	command('uci -q commit network');
@@ -495,14 +513,19 @@ function iface_status() {
 	let addr = '';
 	if (st && type(st['ipv4-address']) == 'array' && length(st['ipv4-address']))
 		addr = st['ipv4-address'][0].address ?? '';
-	// With spares configured, the one in use is in the tunnel's log.
-	const current = (st && st.up)
-		? command("logread -e 'masque' 2>/dev/null | sed -n 's/.*Connected to MASQUE server \\([^ ]*\\).*/\\1/p' | tail -n 1") : '';
+	// netifd keeps the interface up through reconnects; the engine knows more.
+	const t = read_json_file(TUN_STATE) ?? {};
 	return {
 		configured: true,
 		interface: IFACE,
 		endpoint: command('uci -q get ' + i + '.endpoint'),
-		current,
+		link: t.state ?? '',
+		current: t.endpoint ?? '',
+		current_transport: t.transport ?? '',
+		current_sni: t.sni ?? '',
+		current_kex: t.kex ?? '',
+		spare: t.spare == true,
+		fallback: command('uci -q get ' + i + '.fallback') != '0',
 		transport: command('uci -q get ' + i + '.transport') || 'h3',
 		sni: command('uci -q get ' + i + '.sni'),
 		pq: command('uci -q get ' + i + '.pq') == '1',
@@ -546,7 +569,8 @@ const methods = {
 	getSettings: { call: function() { return get_settings(); } },
 	saveOpts: {
 		args: { proto: '', sni: '', pq: false, ipv6: false, ipv6_pool: false, timeout: 0,
-			jobs: 0, sample: 0, port: 0, tg: false, tun_ping: false, yt: false, sites: '' },
+			jobs: 0, sample: 0, port: 0, tg: false, tun_ping: false, yt: false, sites: '',
+			sni_auto: false, fallback: false },
 		call: function(req) { return save_opts(req); }
 	},
 	scanStart: { call: function() { return scan_start(); } },
@@ -556,7 +580,7 @@ const methods = {
 	scanResultClear: { call: function() { return scan_result_clear(); } },
 	scanLog: { call: function() { return scan_log(); } },
 	ifaceApply: {
-		args: { endpoint: '', transport: '', sni: '', pq: false, ipv6: false },
+		args: { endpoint: '', transport: '', sni: '', pq: false, ipv6: false, fallback: false },
 		call: function(req) { return iface_apply(req); }
 	},
 	ifaceStatus: { call: function() { return iface_status(); } },

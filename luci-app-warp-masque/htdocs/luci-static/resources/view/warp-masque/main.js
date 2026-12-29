@@ -10,6 +10,7 @@
 
 var OBJ = 'luci.warpmasque';
 var IFACE = 'masque';
+var DEFAULT_SNI = 'consumer-masque.cloudflareclient.com';
 
 var callAccount   = rpc.declare({ object: OBJ, method: 'accountStatus' });
 var callRegister  = rpc.declare({ object: OBJ, method: 'register' });
@@ -20,7 +21,7 @@ var callConfBase  = rpc.declare({ object: OBJ, method: 'confBase' });
 var callVersion   = rpc.declare({ object: OBJ, method: 'version' });
 var callSettings  = rpc.declare({ object: OBJ, method: 'getSettings' });
 var callSave      = rpc.declare({ object: OBJ, method: 'saveOpts',
-	params: [ 'proto', 'sni', 'pq', 'ipv6', 'ipv6_pool', 'timeout', 'jobs', 'sample', 'port', 'tg', 'tun_ping', 'yt', 'sites' ] });
+	params: [ 'proto', 'sni', 'pq', 'ipv6', 'ipv6_pool', 'timeout', 'jobs', 'sample', 'port', 'tg', 'tun_ping', 'yt', 'sites', 'sni_auto', 'fallback' ] });
 var callScanStart = rpc.declare({ object: OBJ, method: 'scanStart' });
 var callScanStop  = rpc.declare({ object: OBJ, method: 'scanStop' });
 var callScanStat  = rpc.declare({ object: OBJ, method: 'scanStatus' });
@@ -28,7 +29,7 @@ var callResult    = rpc.declare({ object: OBJ, method: 'scanResult' });
 var callClear     = rpc.declare({ object: OBJ, method: 'scanResultClear' });
 var callLog       = rpc.declare({ object: OBJ, method: 'scanLog' });
 var callApply     = rpc.declare({ object: OBJ, method: 'ifaceApply',
-	params: [ 'endpoint', 'transport', 'sni', 'pq', 'ipv6' ] });
+	params: [ 'endpoint', 'transport', 'sni', 'pq', 'ipv6', 'fallback' ] });
 var callIfStatus  = rpc.declare({ object: OBJ, method: 'ifaceStatus' });
 var callIfDown    = rpc.declare({ object: OBJ, method: 'ifaceDown' });
 
@@ -157,7 +158,7 @@ function withSpares(first, list) {
 
 return view.extend({
 	load: function() {
-		return Promise.all([ callAccount(), callSettings(), callResult(), callConfBase(), callVersion() ]);
+		return Promise.all([ callAccount(), callSettings(), callResult(), L.resolveDefault(callConfBase(), {}), callVersion() ]);
 	},
 
 	render: function(data) {
@@ -237,7 +238,7 @@ return view.extend({
 		if (a.registered) {
 			var del = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, 'Удалить аккаунт');
 			del.addEventListener('click', function() {
-				if (!window.confirm('Удалить аккаунт WARP с роутера?')) return;
+				if (!window.confirm('Удалить аккаунт WARP с роутера? Интерфейс ' + IFACE + ' отключится.')) return;
 				callDelete().then(function() { return self.reloadAccount(); });
 			});
 			btns.appendChild(del);
@@ -249,7 +250,7 @@ return view.extend({
 
 	reloadAccount: function() {
 		var self = this;
-		return Promise.all([ callAccount(), callConfBase() ]).then(function(r) {
+		return Promise.all([ callAccount(), L.resolveDefault(callConfBase(), {}) ]).then(function(r) {
 			self.acct = r[0] || {};
 			self.confBase = r[1] || {};
 			self.drawAccount();
@@ -292,8 +293,11 @@ return view.extend({
 			'Порты 443, 500, 1701, 4500, 4443, 8443, 8095.'));
 
 		var sni = E('input', { type: 'text', name: 'sni', 'class': 'cbi-input-text', value: s.sni || '',
-			placeholder: 'consumer-masque.cloudflareclient.com' });
-		sec.appendChild(field('SNI', sni, 'Пусто — стандартный. Другое имя иногда проходит DPI. Действует на скан и на интерфейс.'));
+			placeholder: DEFAULT_SNI });
+		var sniAuto = checkbox('sni_auto', s.sni_auto, 'Подобрать SNI перед сканом');
+		sec.appendChild(field('SNI', E('div', {}, [ sni, E('br'), sniAuto.label ]),
+			'Имя в TLS, другое имя иногда проходит DPI. Пусто — стандартное. При подборе пробуются имя из поля, ' +
+			'ozon.ru, wb.ru и стандартное; скан и интерфейс берут то, с которым отвечает больше эндпоинтов.'));
 
 		var pq = checkbox('pq', s.pq, 'Пост-квантовый обмен ключами (X25519MLKEM768)');
 		sec.appendChild(field('Обмен ключами', pq.label,
@@ -332,7 +336,7 @@ return view.extend({
 		syncProto();
 
 		this.form = { proto: proto, sni: sni, pq: pq.box, ipv6_pool: v6pool.box, timeout: timeout,
-			jobs: jobs, sample: sample, port: port, tg: tg.box, tun_ping: tp.box, yt: yt.box, sites: sites };
+			jobs: jobs, sample: sample, port: port, tg: tg.box, tun_ping: tp.box, yt: yt.box, sites: sites, sni_auto: sniAuto.box };
 		sec.addEventListener('change', function() { self.save(); });
 
 		var start = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, 'Найти эндпоинты');
@@ -383,14 +387,16 @@ return view.extend({
 			tg: f.tg.checked,
 			tun_ping: f.tun_ping.checked,
 			yt: f.yt.checked,
-			sites: parseSites(f.sites.value).list.slice(0, 3).join(',')
+			sites: parseSites(f.sites.value).list.slice(0, 3).join(','),
+			sni_auto: f.sni_auto.checked
 		};
 	},
 
 	save: function() {
 		var v = this.formValues();
 		var ipv6 = this.ifV6 ? this.ifV6.checked : !!this.settings.ipv6;
-		return callSave(v.proto, v.sni, v.pq, ipv6, v.ipv6_pool, v.timeout, v.jobs, v.sample, v.port, v.tg, v.tun_ping, v.yt, v.sites);
+		var fallback = this.ifFb ? this.ifFb.checked : !!this.settings.fallback;
+		return callSave(v.proto, v.sni, v.pq, ipv6, v.ipv6_pool, v.timeout, v.jobs, v.sample, v.port, v.tg, v.tun_ping, v.yt, v.sites, v.sni_auto, fallback);
 	},
 
 	pollScan: function() {
@@ -405,7 +411,7 @@ return view.extend({
 				if (st.running) seen = true;
 				self.bar.firstChild.style.width = (st.percent || 0) + '%';
 				self.status.textContent = st.running
-					? ('Проверено ' + (st.done || 0) + ' из ' + (st.total || '?') + '…')
+					? (st.phase === 'sni' ? 'Подбираю SNI: проверка ' : 'Проверено ') + (st.done || 0) + ' из ' + (st.total || '?') + '…'
 					: 'Готово.';
 				if (st.running || (!seen && Date.now() - started < 15000)) return;
 				poll.remove(tick);
@@ -424,14 +430,17 @@ return view.extend({
 		while (box.firstChild) box.removeChild(box.firstChild);
 		var list = (res && res.endpoints) || [];
 		var h2 = res && res.proto === 'masque-h2';
+		// The interface has to use the name the scan passed with. Results saved by
+		// 0.1.4 do not name it: the form's then.
+		var sni = res && res.sni ? (res.sni === DEFAULT_SNI ? '' : res.sni) : null;
 		if (!res || !res.proto) return;
 		var head = E('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0' });
 		head.appendChild(E('strong', {}, 'Найдено: ' + list.length + (res.probed ? ' из ' + res.probed : '') +
-			' (' + (h2 ? 'HTTP/2' : 'HTTP/3') + ')' + (res.saved ? ' — результат прошлого скана' : '')));
+			' (' + (h2 ? 'HTTP/2' : 'HTTP/3') + (res.sni ? ', SNI ' + (sni || 'стандартный') : '') + ')' + (res.saved ? ' — результат прошлого скана' : '')));
 		var acts = E('div', { style: 'display:flex;gap:8px' });
 		if (list.length) {
 			var best = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, 'Интерфейс с лучшим');
-			best.addEventListener('click', function() { self.apply(withSpares(list[0].endpoint, list), h2); });
+			best.addEventListener('click', function() { self.apply(withSpares(list[0].endpoint, list), h2, sni); });
 			acts.appendChild(best);
 		}
 		var clr = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, 'Очистить');
@@ -472,9 +481,9 @@ return view.extend({
 			});
 			var td = E('td', { 'class': 'td', style: 'white-space:nowrap' });
 			var use = E('button', { 'class': 'btn cbi-button cbi-button-apply', style: 'font-size:12px' }, 'В интерфейс');
-			use.addEventListener('click', function() { self.apply(withSpares(r.endpoint, list), h2); });
+			use.addEventListener('click', function() { self.apply(withSpares(r.endpoint, list), h2, sni); });
 			var cp = E('button', { 'class': 'btn cbi-button', style: 'font-size:12px;margin-left:4px',
-				title: 'Конфиг для usque (usque socks -c config.json)' }, 'config.json');
+				title: 'Конфиг для usque (usque socks -c config.json' + (sni ? ' -s ' + sni : '') + ')' }, 'config.json');
 			cp.addEventListener('click', function() { copyText(usqueConf(self.confBase, r.endpoint, h2), cp); });
 			td.appendChild(use);
 			td.appendChild(cp);
@@ -499,7 +508,11 @@ return view.extend({
 		var v6 = checkbox('ipv6', this.settings.ipv6, 'Назначить интерфейсу и IPv6-адрес аккаунта');
 		this.ifV6 = v6.box;
 		v6.box.addEventListener('change', function() { self.save(); });
-		sec.appendChild(E('div', { style: 'margin-top:8px' }, v6.label));
+		var fb = checkbox('fallback', this.settings.fallback, 'Запасные пути: если эндпоинты не работают, пробовать порт 8443, другой протокол и SNI');
+		this.ifFb = fb.box;
+		fb.box.addEventListener('change', function() { self.save(); });
+		sec.appendChild(E('div', { style: 'margin-top:8px' }, [ v6.label, E('br'), fb.label ]));
+		sec.appendChild(hint('Действуют при создании или обновлении интерфейса.'));
 
 		var btns = E('div', { style: 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap' });
 		this.defBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, 'Создать со стандартным эндпоинтом');
@@ -526,7 +539,8 @@ return view.extend({
 				body.appendChild(E('p', {}, 'Интерфейс ещё не создан.'));
 				return;
 			}
-			var state = st.up ? badge('ПОДКЛЮЧЁН', '#16a34a')
+			var broken = st.up && st.link && st.link !== 'connected';
+			var state = broken ? badge('ПЕРЕПОДКЛЮЧАЕТСЯ', '#b45309') : st.up ? badge('ПОДКЛЮЧЁН', '#16a34a')
 				: (st.pending ? badge('ПОДКЛЮЧАЕТСЯ', '#b45309') : badge(st.auto ? 'ОТКЛЮЧЁН' : 'ВЫКЛЮЧЕН', '#b91c1c'));
 			var t = E('table', { 'class': 'table' });
 			var row = function(k, v) {
@@ -538,12 +552,17 @@ return view.extend({
 				t.appendChild(tr);
 			};
 			row('Состояние', state);
+			if (broken) row('Связь', 'данные сейчас не проходят, туннель ищет рабочий путь');
 			var eps = String(st.endpoint || '').split(/[\s,]+/).filter(function(x) { return x; });
-			var cur = eps.indexOf(st.current) >= 0 ? st.current : eps[0];
-			row('Эндпоинт', (cur || '—') + ' (' + (st.transport === 'h2' ? 'HTTP/2' : 'HTTP/3') + ')');
+			var name = function(t) { return t === 'h2' ? 'HTTP/2' : 'HTTP/3'; };
+			// A spare way is not in the settings: name it apart from them.
+			if (st.up && !broken && st.spare)
+				row('Сейчас через', st.current + ' (' + name(st.current_transport) + ', SNI ' + st.current_sni + ') — запасной путь: настроенные эндпоинты не ответили');
+			var cur = !st.spare && eps.indexOf(st.current) >= 0 ? st.current : eps[0];
+			row('Эндпоинт', (cur || 'стандартный') + ' (' + name(st.transport) + ')');
 			if (eps.length > 1) row('Запасные', eps.filter(function(x) { return x !== cur; }).join(', '));
 			if (st.sni) row('SNI', st.sni);
-			row('Обмен ключами', st.pq ? 'пост-квантовый (X25519MLKEM768)' : 'P-256');
+			row('Обмен ключами', !st.pq ? 'P-256' : (st.current_kex === 'P-256' ? 'P-256 (с пост-квантовым не подключился)' : 'пост-квантовый (X25519MLKEM768)'));
 			if (st.address) row('Адрес', st.address + (st.device ? ' на ' + st.device : '') + (st.ipv6 ? ' + IPv6' : ''));
 			if (st.up && st.uptime) row('Время работы', Math.floor(st.uptime / 60) + ' мин');
 			if (st.error) row('Ошибка', st.error);
@@ -553,16 +572,19 @@ return view.extend({
 		}, function() {});
 	},
 
-	apply: function(endpoint, h2) {
+	// sni: the name the scan found the endpoint with, null for the form's.
+	apply: function(endpoint, h2, sni) {
 		var self = this;
 		var v = this.form ? this.formValues() : { sni: '', pq: false };
+		if (sni != null) v.sni = sni;
 		var v6 = this.ifV6 ? this.ifV6.checked : false;
+		var fallback = this.ifFb ? this.ifFb.checked : true;
 		var eps = endpoint.split(',');
 		var what = eps[0] + (h2 ? ' (HTTP/2)' : ' (HTTP/3)') + (v.sni ? ', SNI ' + v.sni : '') +
 			(v.pq ? ', пост-квантовый обмен ключами' : '') + (v6 ? ', с IPv6' : '') +
 			(eps.length > 1 ? ', запасные ' + eps.slice(1).join(' и ') : '');
 		if (!window.confirm('Создать или обновить интерфейс ' + IFACE + ': ' + what + '?')) return;
-		return callApply(endpoint, h2 ? 'h2' : 'h3', v.sni, v.pq, v6).then(function(r) {
+		return callApply(endpoint, h2 ? 'h2' : 'h3', v.sni, v.pq, v6, fallback).then(function(r) {
 			if (!r || r.error) {
 				ui.addNotification(null, E('p', {}, (r && r.error) || 'Не удалось создать интерфейс'), 'error');
 				return;

@@ -253,7 +253,10 @@ func selfSignedCert(priv *ecdsa.PrivateKey) ([][]byte, error) {
 	return [][]byte{der}, nil
 }
 
-func (a masqueAccount) tlsConfig() (*tls.Config, error) {
+func (a masqueAccount) tlsConfig() (*tls.Config, error) { return a.tlsConfigFor(masqueSNI) }
+
+// tlsConfigFor also makes a fresh client certificate, valid for a day.
+func (a masqueAccount) tlsConfigFor(sni string) (*tls.Config, error) {
 	privDER, err := base64.StdEncoding.DecodeString(a.PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("masque private key: %w", err)
@@ -278,7 +281,7 @@ func (a masqueAccount) tlsConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := api.PrepareTlsConfig(priv, peerPub, cert, masqueSNI, false)
+	cfg, err := api.PrepareTlsConfig(priv, peerPub, cert, sni, false)
 	if err != nil {
 		return nil, err
 	}

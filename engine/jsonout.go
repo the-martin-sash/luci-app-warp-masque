@@ -73,7 +73,9 @@ func jsonYouTubeOf(rs []siteResult) *jsonYouTube {
 type jsonReport struct {
 	// Proto is the protocol the scan ran (wg, awg, masque, masque-h2): the page
 	// builds a different config for a MASQUE endpoint and offers the interface.
-	Proto     string         `json:"proto,omitempty"`
+	Proto string `json:"proto,omitempty"`
+	// SNI is the name a MASQUE scan used: the interface has to use the same one.
+	SNI       string         `json:"sni,omitempty"`
 	Working   int            `json:"working"`
 	Probed    int            `json:"probed"`
 	TGOK      int            `json:"tg_working"`
@@ -87,6 +89,9 @@ func jsonFromPhase(ph phaseResult) jsonReport {
 		Proto:     ph.run.name,
 		Probed:    len(ph.results),
 		Endpoints: make([]jsonEndpoint, 0, len(ph.results)),
+	}
+	if ph.run.isMASQUE() {
+		rep.SNI = masqueSNI
 	}
 	if len(telegramDCs) > 0 {
 		rep.TGTotal = len(telegramDCs)

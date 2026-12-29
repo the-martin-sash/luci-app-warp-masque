@@ -186,6 +186,10 @@ func runScanCmd(ctx context.Context, opts options) error {
 		defer pe.finish()
 	}
 
+	if opts.sniAuto && run.isMASQUE() {
+		chooseSNI(ctx, run.name == protoMASQUEH2, time.Duration(opts.timeoutSec)*time.Second, pw)
+	}
+
 	ph, err := runScanUI(ctx, cancel, opts, run, ips, time.Duration(opts.timeoutSec)*time.Second, "", "", pe)
 	if err != nil {
 		// The page reads JSON, so a failure has to arrive as JSON too - exiting

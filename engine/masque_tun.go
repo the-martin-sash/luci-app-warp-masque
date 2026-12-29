@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,6 +27,7 @@ import (
 	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/Diniboy1123/usque/api"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 const (
@@ -37,7 +39,7 @@ const (
 	// quiet link is not torn down between keepalives.
 	tunKeepalive     = 25 * time.Second
 	tunIdleTimeout   = 60 * time.Second
-	tunDialTimeout   = 15 * time.Second
+	tunDialTimeout   = 10 * time.Second
 	tunBackoffMin    = time.Second
 	tunBackoffMax    = 30 * time.Second
 	tunReadBuf       = 65536
@@ -47,6 +49,11 @@ const (
 	// exchange, the session falls back to P-256 (the Trames rule): on some
 	// mobile networks the two-packet ClientHello never completes.
 	tunPQFallbackAfter = 2
+	// A connection that keeps ending within tunShortLife is as good as a dead
+	// one: after this many the tunnel moves on.
+	tunShortLife    = time.Minute
+	tunShortLivesOK = 2
+	tunCloseTimeout = 3 * time.Second
 )
 
 func runTunnelCmd(ctx context.Context, opts options) error {
@@ -77,10 +84,11 @@ func runTunnelCmd(ctx context.Context, opts options) error {
 	if masqueAcct == nil {
 		return fmt.Errorf("%s holds no MASQUE device: register the account again", opts.accountPath)
 	}
-	tlsCfg, err := masqueAcct.tlsConfig()
-	if err != nil {
-		return err
+	src, err := netip.ParseAddr(masqueAcct.IPv4)
+	if err != nil || !src.Is4() {
+		return fmt.Errorf("%s holds no IPv4 address: register the account again", opts.accountPath)
 	}
+	ways := tunWays(endpoints, h2, masqueSNI, opts.fallback)
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -92,69 +100,85 @@ func runTunnelCmd(ctx context.Context, opts options) error {
 	defer dev.Close()
 	tunLog("TUN %s created, MTU %d", opts.tunDev, mtu)
 
-	t := &kernelTunnel{dev: dev, tlsCfg: tlsCfg, h2: h2}
+	t := &kernelTunnel{dev: dev}
 	go t.pumpOut()
 
+	state := &tunState{path: opts.stateFile}
+	defer state.clear()
 	hooked := false
 	backoff := tunBackoffMin
-	mode := "HTTP/3"
-	if h2 {
-		mode = "HTTP/2"
-	}
-	// A failed dial moves on to the next endpoint; a connection that worked
-	// and then dropped is retried on the same endpoint first, because most
-	// drops are a blip on the path rather than a dead endpoint.
+	// A failed dial moves on to the next way; a connection that worked and then
+	// dropped is retried the same way first, because most drops are a blip on
+	// the path rather than a dead endpoint.
 	idx := 0
-	failsInRow := 0
+	failsInRow, shortLives := 0, 0
 	for ctx.Err() == nil {
-		ep := endpoints[idx]
-		tunLog("connecting to %s over %s (SNI %s)", ep, mode, masqueSNI)
-		lost, err := t.connect(ctx, ep)
+		w := ways[idx]
+		if hooked {
+			state.set("reconnecting", w, "")
+		} else {
+			state.set("connecting", w, "")
+		}
+		tunLog("connecting to %s", w)
+		err := t.connect(ctx, w, src)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
 			}
-			tunLog("connect to %s failed: %v", ep, err)
+			tunLog("connect to %s failed: %v", w.endpoint, err)
 			failsInRow++
 			if masquePQ && failsInRow >= tunPQFallbackAfter {
 				masquePQ = false
-				if cfg, cerr := masqueAcct.tlsConfig(); cerr == nil {
-					t.tlsCfg = cfg
-					tunLog("post-quantum key exchange did not connect %d times - falling back to P-256 for this session", failsInRow)
-					// The same endpoint gets the first P-256 try: it may well be
-					// alive and only the key exchange stalled.
-					if !sleepCtx(ctx, tunBackoffMin) {
-						break
-					}
-					continue
+				tunLog("post-quantum key exchange did not connect %d times - falling back to P-256 for this session", failsInRow)
+				// The same endpoint gets the first P-256 try: it may well be
+				// alive and only the key exchange stalled.
+				if !sleepCtx(ctx, tunBackoffMin) {
+					break
 				}
+				continue
 			}
-			idx = (idx + 1) % len(endpoints)
-			if !sleepCtx(ctx, backoff) {
+			// The pause grows with every full round, not with every way: a
+			// network that blocks QUIC should get to HTTP/2 without waiting.
+			idx++
+			pause := tunBackoffMin
+			if idx == len(ways) {
+				idx = 0
+				pause = backoff
+				backoff = min(backoff*2, tunBackoffMax)
+			}
+			if !sleepCtx(ctx, pause) {
 				break
 			}
-			backoff = min(backoff*2, tunBackoffMax)
 			continue
 		}
 		kex := "P-256"
 		if masquePQ {
 			kex = "post-quantum"
 		}
-		tunLog("Connected to MASQUE server %s (%s key exchange)", ep, kex)
+		tunLog("Connected to MASQUE server %s (%s key exchange)", w.endpoint, kex)
+		if w.spare {
+			tunLog("none of the configured endpoints worked: this is a spare way, %s", w)
+		}
+		state.set("connected", w, kex)
 		backoff = tunBackoffMin
 		failsInRow = 0
 		if !hooked {
 			hooked = true
-			if err := runTunHook(opts.hook, opts.tunDev, mtu, ep); err != nil {
+			if err := runTunHook(opts.hook, opts.tunDev, mtu, w.endpoint); err != nil {
 				tunLog("hook failed: %v", err)
 			}
 		}
-		select {
-		case <-ctx.Done():
-		case err := <-lost:
-			tunLog("connection to %s lost: %v", ep, err)
+		started := time.Now()
+		if err := t.live().watch(ctx, liveInterval, probeWait); ctx.Err() == nil {
+			tunLog("connection to %s lost: %v", w.endpoint, err)
 		}
 		t.drop()
+		if time.Since(started) >= tunShortLife {
+			shortLives = 0
+		} else if shortLives++; shortLives >= tunShortLivesOK {
+			shortLives = 0
+			idx = (idx + 1) % len(ways)
+		}
 		if !sleepCtx(ctx, tunBackoffMin) {
 			break
 		}
@@ -236,20 +260,19 @@ func runTunHook(path, dev string, mtu int, endpoint string) error {
 // scanner's masqueTunnel: a per-connection reader would be left blocked in
 // Read after a reconnect.
 type kernelTunnel struct {
-	dev    io.ReadWriteCloser
-	tlsCfg *tls.Config
-	h2     bool
+	dev io.ReadWriteCloser
 
-	mu      sync.Mutex
-	conn    *connectip.Conn
-	closeFn func()
+	mu  sync.Mutex
+	cur *masqueSession
 }
 
-func (t *kernelTunnel) current() *connectip.Conn {
+func (t *kernelTunnel) current() *masqueSession {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.conn
+	return t.cur
 }
+
+func (t *kernelTunnel) live() *liveConn { return t.current().live }
 
 func (t *kernelTunnel) pumpOut() {
 	buf := make([]byte, tunReadBuf)
@@ -258,11 +281,11 @@ func (t *kernelTunnel) pumpOut() {
 		if err != nil {
 			return
 		}
-		conn := t.current()
-		if conn == nil || n == 0 {
+		s := t.current()
+		if s == nil || n == 0 {
 			continue
 		}
-		icmp, err := conn.WritePacket(buf[:n])
+		icmp, err := s.conn.WritePacket(buf[:n])
 		if err != nil {
 			continue
 		}
@@ -274,13 +297,54 @@ func (t *kernelTunnel) pumpOut() {
 	}
 }
 
-func (t *kernelTunnel) connect(ctx context.Context, endpoint string) (<-chan error, error) {
+func (t *kernelTunnel) connect(ctx context.Context, w tunWay, src netip.Addr) error {
+	// Built anew every time: the client certificate in it is valid for a day,
+	// and the interface stays up for longer.
+	cfg, err := masqueAcct.tlsConfigFor(w.sni)
+	if err != nil {
+		return err
+	}
+	s, err := dialMasque(ctx, cfg, w, tunDialTimeout, src, func(p []byte) error {
+		if _, err := t.dev.Write(p); err != nil {
+			return fmt.Errorf("write to TUN: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.cur = s
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *kernelTunnel) drop() {
+	t.mu.Lock()
+	s := t.cur
+	t.cur = nil
+	t.mu.Unlock()
+	if s != nil {
+		s.close()
+	}
+}
+
+// masqueSession is one CONNECT-IP connection that has passed data.
+type masqueSession struct {
+	conn  *connectip.Conn
+	live  *liveConn
+	close func()
+}
+
+// dialMasque connects and asks a question through the new tunnel: on a filtered
+// network the handshake alone completes on endpoints that pass nothing.
+func dialMasque(ctx context.Context, tlsCfg *tls.Config, w tunWay, timeout time.Duration, src netip.Addr, deliver func([]byte) error) (*masqueSession, error) {
 	var remote net.Addr
 	var err error
-	if t.h2 {
-		remote, err = net.ResolveTCPAddr("tcp", endpoint)
+	if w.h2 {
+		remote, err = net.ResolveTCPAddr("tcp", w.endpoint)
 	} else {
-		remote, err = net.ResolveUDPAddr("udp", endpoint)
+		remote, err = net.ResolveUDPAddr("udp", w.endpoint)
 	}
 	if err != nil {
 		return nil, err
@@ -291,52 +355,58 @@ func (t *kernelTunnel) connect(ctx context.Context, endpoint string) (<-chan err
 	// carried by this context, so cancelling it after the dial would end the
 	// tunnel (the scanner's handshake has the same rule).
 	connCtx, cancelConn := context.WithCancel(ctx)
-	dialTimer := time.AfterFunc(tunDialTimeout, cancelConn)
-	udpConn, tr, conn, _, err := api.ConnectTunnel(connCtx, t.tlsCfg,
-		&quic.Config{EnableDatagrams: true, KeepAlivePeriod: tunKeepalive,
-			HandshakeIdleTimeout: tunDialTimeout, MaxIdleTimeout: tunIdleTimeout},
-		masqueConnectURI, remote, t.h2)
-	if !dialTimer.Stop() && err == nil {
-		err = errors.New("dial timed out")
+	type dialed struct {
+		udp  *net.UDPConn
+		tr   *http3.Transport
+		conn *connectip.Conn
+		err  error
+	}
+	results := make(chan dialed, 1)
+	go func() {
+		udp, tr, conn, _, err := api.ConnectTunnel(connCtx, tlsCfg,
+			&quic.Config{EnableDatagrams: true, KeepAlivePeriod: tunKeepalive,
+				HandshakeIdleTimeout: timeout, MaxIdleTimeout: tunIdleTimeout},
+			masqueConnectURI, remote, w.h2)
+		results <- dialed{udp, tr, conn, err}
+	}()
+	var d dialed
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case d = <-results:
+	case <-timer.C:
+		// A blocked endpoint can finish the QUIC handshake and never answer the
+		// request, and cancelling does not end that wait: leave it behind.
+		cancelConn()
+		go func() {
+			late := <-results
+			closeMasqueTransport(late.udp, late.tr, late.conn)
+		}()
+		return nil, errors.New("dial timed out")
+	}
+	udpConn, tr, conn, err := d.udp, d.tr, d.conn, d.err
+	closeAll := func() {
+		cancelConn()
+		// Closing says goodbye to the peer, which can block on a dead HTTP/2
+		// connection: the next attempt must not wait for that.
+		done := make(chan struct{})
+		go func() {
+			closeMasqueTransport(udpConn, tr, conn)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(tunCloseTimeout):
+		}
 	}
 	if err != nil {
-		cancelConn()
-		closeMasqueTransport(udpConn, tr, conn)
+		closeAll()
 		return nil, err
 	}
-
-	lost := make(chan error, 1)
-	go func() {
-		buf := make([]byte, tunReadBuf)
-		for {
-			n, err := conn.ReadPacket(buf, true)
-			if err != nil {
-				lost <- err
-				return
-			}
-			if _, err := t.dev.Write(buf[:n]); err != nil {
-				lost <- fmt.Errorf("write to TUN: %w", err)
-				return
-			}
-		}
-	}()
-
-	t.mu.Lock()
-	t.conn = conn
-	t.closeFn = func() {
-		cancelConn()
-		closeMasqueTransport(udpConn, tr, conn)
+	s := &masqueSession{conn: conn, live: newLiveConn(conn, src, deliver), close: closeAll}
+	if !s.live.answers(ctx, probeWait) {
+		closeAll()
+		return nil, errTunnelSilent
 	}
-	t.mu.Unlock()
-	return lost, nil
-}
-
-func (t *kernelTunnel) drop() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closeFn != nil {
-		t.closeFn()
-		t.closeFn = nil
-	}
-	t.conn = nil
+	return s, nil
 }

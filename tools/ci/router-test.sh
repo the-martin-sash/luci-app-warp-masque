@@ -141,7 +141,7 @@ scan() {
 }
 
 step "scan over HTTP/3 through the backend"
-scan h3 '{"proto":"masque","sni":"","pq":false,"ipv6":false,"ipv6_pool":false,"timeout":5,"jobs":8,"sample":2,"port":0,"tg":false,"tun_ping":true,"yt":true,"sites":"example.com,no-such-name.invalid"}'
+scan h3 '{"proto":"masque","sni":"","pq":false,"ipv6":false,"ipv6_pool":false,"timeout":5,"jobs":8,"sample":2,"port":0,"tg":false,"tun_ping":true,"yt":true,"sites":"example.com,no-such-name.invalid","sni_auto":true}'
 grep -q '"proto": "masque"' /tmp/result.json || fail "h3: the result does not name the protocol"
 sed -n '/"youtube": {/,/^\t*}/p' /tmp/result.json | head -n 40
 # YouTube may turn a datacenter's WARP exit away, so only an answer is required.
@@ -155,10 +155,15 @@ best=$(sed -n 's/^ *"endpoint": "\(.*\)",*/\1/p' /tmp/result.json | head -n 1)
 [ -n "$best" ] || best=162.159.198.1:443
 echo "best: $best"
 
+grep -E '^(SNI|scanning)' /tmp/warp-masque-state/scan.log
+sni=$(sed -n 's/^\t"sni": "\(.*\)",*/\1/p' /tmp/result.json | head -n 1)
+grep -q "scanning with SNI $sni\$" /tmp/warp-masque-state/scan.log && [ -n "$sni" ] || fail "sni-auto: the result names SNI '$sni'"
+
 step "scan over HTTP/2 through the backend (2 addresses per /24, port 443)"
-scan h2 '{"proto":"masque-h2","sni":"","pq":false,"ipv6":false,"ipv6_pool":false,"timeout":5,"jobs":8,"sample":2,"port":443,"tg":false,"tun_ping":true,"yt":false,"sites":""}'
+scan h2 '{"proto":"masque-h2","sni":"","pq":false,"ipv6":false,"ipv6_pool":false,"timeout":5,"jobs":8,"sample":2,"port":443,"tg":false,"tun_ping":true,"yt":false,"sites":"","sni_auto":false}'
 grep -q '"youtube"' /tmp/result.json && fail "h2: YouTube was checked though it is off"
 grep -q '"proto": "masque-h2"' /tmp/result.json || fail "h2: the result does not name the protocol"
+grep -q '"sni": "consumer-masque.cloudflareclient.com"' /tmp/result.json || fail "h2: the scan did not use the default SNI"
 
 wait_log() {
 	pat="$1"; from="$2"; limit="${3:-60}"
@@ -187,7 +192,9 @@ check_iface() {
 	trace=$(curl -s --interface masque --max-time 25 https://www.cloudflare.com/cdn-cgi/trace)
 	echo "$trace" | grep -E '^(ip|colo|warp)='
 	echo "$trace" | grep -q '^warp=on' || fail "$label: traffic through masque does not come out of WARP"
-	ubus call $OBJ ifaceStatus | grep -E '"up"|"endpoint"|"transport"|"pq"'
+	ubus call $OBJ ifaceStatus > /tmp/ifstatus.json
+	grep -E '"up"|"endpoint"|"transport"|"pq"|"link"|"current"|"spare"' /tmp/ifstatus.json
+	grep -q '"link": "\(re\)*connecting"' /tmp/ifstatus.json && fail "$label: the status says there is no connection"
 }
 
 step "interface over HTTP/3 ($best)"
@@ -197,12 +204,14 @@ uci show network.masque
 uci show firewall | grep -E "name='masque'|network='masque'|dest='masque'" || fail "no firewall zone for masque"
 wait_log 'Connected to MASQUE server' "$m" 60 || fail "h3: no connection"
 check_iface h3
+grep -q '"link": "connected"' /tmp/ifstatus.json || fail "h3: the engine does not report its state"
+uci show firewall | grep -q "masq6='1'" || fail "no IPv6 masquerading in the zone"
 
 # Each default address on its own: a dead one would hide behind its spare.
 for ep in 162.159.199.2:443 162.159.198.2:443; do
 	step "interface over HTTP/2 ($ep)"
 	m=$(mark)
-	ubus call $OBJ ifaceApply "{\"endpoint\":\"$ep\",\"transport\":\"h2\",\"sni\":\"\",\"pq\":false,\"ipv6\":false}"
+	ubus call $OBJ ifaceApply "{\"endpoint\":\"$ep\",\"transport\":\"h2\",\"sni\":\"\",\"pq\":false,\"ipv6\":false,\"fallback\":false}"
 	wait_log 'over HTTP/2' "$m" 30 && wait_log "Connected to MASQUE server $ep" "$m" 60 || fail "h2: no connection to $ep"
 	check_iface "h2 $ep"
 done
@@ -221,7 +230,7 @@ ubus call $OBJ ifaceApply '{"endpoint":"","transport":"h2","sni":"","pq":false,"
 for ep in 162.159.198.1:443 162.159.199.1:443; do
 	step "for the record: HTTP/2 to $ep"
 	m=$(mark)
-	ubus call $OBJ ifaceApply "{\"endpoint\":\"$ep\",\"transport\":\"h2\",\"sni\":\"\",\"pq\":false,\"ipv6\":false}" >/dev/null
+	ubus call $OBJ ifaceApply "{\"endpoint\":\"$ep\",\"transport\":\"h2\",\"sni\":\"\",\"pq\":false,\"ipv6\":false,\"fallback\":false}" >/dev/null
 	if wait_log "Connected to MASQUE server $ep" "$m" 40; then echo "$ep takes MASQUE over HTTP/2"
 	else echo "$ep does not take MASQUE over HTTP/2:"; tail -n +"$((m + 1))" /tmp/netifd.log | tail -n 6; fi
 done
@@ -252,6 +261,59 @@ ubus call $OBJ ifaceApply "{\"endpoint\":\"192.0.2.1:443,$best\",\"transport\":\
 wait_log "Connected to MASQUE server $best" "$m" 90 || fail "spare: no connection through the second endpoint"
 check_iface spare
 
+link() { ubus call $OBJ ifaceStatus | sed -n 's/^\t"link": "\(.*\)",*/\1/p'; }
+wait_link() {
+	i=0
+	while [ $i -lt "$2" ]; do
+		[ "$(link)" = "$1" ] && { echo "$1 after ${i}s"; return 0; }
+		sleep 2
+		i=$((i + 2))
+	done
+	return 1
+}
+# Packets vanish without an error, like on a filtering network.
+block() { nft add rule inet wmtest out ip daddr 162.159.198.0/23 meta l4proto "$1" drop; }
+
+step "QUIC gets blocked while the tunnel is up: over to HTTP/2 by itself"
+nft add table inet wmtest && nft add chain inet wmtest out '{ type filter hook output priority 0; }' || fail "nft does not work here"
+ubus call $OBJ ifaceApply '{"endpoint":"162.159.198.1:443","transport":"h3","sni":"","pq":false,"ipv6":false,"fallback":true}' >/dev/null
+sleep 2
+wait_link connected 60 || fail "block: no connection to begin with"
+m=$(mark)
+block udp
+wait_log 'no answer through the tunnel' "$m" 50 || fail "block: the dead connection was not noticed"
+wait_log 'this is a spare way' "$m" 90 || fail "block: the tunnel did not move to a spare way"
+check_iface "spare way"
+grep -q '"spare": true' /tmp/ifstatus.json && grep -q '"current_transport": "h2"' /tmp/ifstatus.json || fail "block: the status does not name the spare way"
+
+step "everything gets blocked: a dead HTTP/2 connection is noticed, the status says so"
+m=$(mark)
+block tcp
+wait_link reconnecting 60 || fail "block: the status still says connected"
+tail -n +"$((m + 1))" /tmp/netifd.log | head -n 4
+ubus call network.interface.masque status | grep -q '"up": true' || fail "block: netifd dropped the interface"
+
+step "the block is lifted: connected again"
+nft delete table inet wmtest
+wait_link connected 120 || fail "block: no connection after the block"
+check_iface unblocked
+
+step "a new account: the interface moves to it"
+old_id=$(ubus call $OBJ accountStatus | sed -n 's/.*"id": "\(.*\)".*/\1/p')
+m=$(mark)
+ubus call $OBJ renewAccount >/dev/null
+i=0
+while [ $i -lt 150 ]; do
+	ubus call $OBJ accountStatus | grep -q '"registering": false' && break
+	sleep 2
+	i=$((i + 2))
+done
+new_id=$(ubus call $OBJ accountStatus | sed -n 's/.*"id": "\(.*\)".*/\1/p')
+[ -n "$new_id" ] && [ "$new_id" != "$old_id" ] || fail "renew: the account is the same"
+grep 'restarting interface' /tmp/warp-masque-state/register.log || fail "renew: the interface was not restarted"
+wait_log 'Connected to MASQUE server' "$m" 60 || fail "renew: no connection with the new account"
+check_iface renewed
+
 if [ -n "$OLD" ]; then
 	step "upgrade from $(ls "$OLD" | head -n 1) with the interface up"
 	put() {
@@ -278,6 +340,16 @@ ubus call $OBJ ifaceDown
 sleep 3
 ubus call network.interface.masque status | grep -q '"up": false' || fail "masque is still up after ifaceDown"
 [ "$(uci -q get network.masque.auto)" = 0 ] || fail "auto is not 0 after ifaceDown"
+
+step "delete the account: the interface goes down"
+uci set network.masque.auto=1
+uci commit network
+ifup masque
+check_iface "before deleting"
+ubus call $OBJ deleteAccount
+sleep 3
+ubus call network.interface.masque status | grep -q '"up": false' || fail "the tunnel outlives its account"
+[ -e /tmp/warp-masque-state/tunnel-masque.json ] && fail "the state file outlives the tunnel"
 
 if [ -n "$RR_SUM" ]; then
 	step "remove luci-app-warp-masque; RR WARP Scanner stays intact"

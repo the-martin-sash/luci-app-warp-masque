@@ -91,6 +91,10 @@ return network.registerProtocol('masque', {
 		o = s.taboption('general', form.Flag, 'pq', 'Пост-квантовый обмен ключами',
 			'X25519MLKEM768. Если с ним подключиться не удаётся, туннель сам переходит на P-256.');
 
+		o = s.taboption('general', form.Flag, 'fallback', 'Запасные пути',
+			'Если ни один из эндпоинтов не работает, пробовать порт 8443, другой протокол и другой SNI.');
+		o.default = '1';
+
 		o = s.taboption('advanced', form.Value, 'mtu', 'MTU');
 		o.placeholder = '1280';
 		o.datatype = 'range(1280,1500)';

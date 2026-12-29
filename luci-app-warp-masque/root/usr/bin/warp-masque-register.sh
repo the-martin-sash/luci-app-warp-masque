@@ -38,12 +38,22 @@ run_engine() {
 # for. The outer WireGuard device is not registered at all (-no-outer).
 ok() { [ "$1" -eq 0 ] && [ -s "$ACCOUNT" ] && grep -q '"masque"' "$ACCOUNT"; }
 
+# A running tunnel read the account when it started and would keep the old one.
+registered() {
+	log "account registered ($1)"
+	for s in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.proto='masque'\$/\1/p"); do
+		[ "$(uci -q get "network.$s.auto")" = 0 ] && continue
+		log "restarting interface $s with the new account"
+		ifup "$s" >/dev/null 2>&1
+	done
+	exit 0
+}
+
 log "stage 1: standard registration"
 run_engine $EXTRA -no-outer -a "$ACCOUNT"
 rc=$?
 if ok "$rc"; then
-	log "account registered (standard path)"
-	exit 0
+	registered "standard path"
 fi
 log "stage 1 failed (engine rc=$rc)"
 
@@ -52,8 +62,7 @@ if listening "$ZB"; then
 	run_engine $EXTRA -no-outer -x "http://$ZB" -a "$ACCOUNT"
 	rc=$?
 	if ok "$rc"; then
-		log "account registered (zeroblock)"
-		exit 0
+		registered "zeroblock"
 	fi
 	log "stage 2 failed (engine rc=$rc)"
 else
@@ -82,8 +91,7 @@ if listening "$OP"; then
 	run_engine $EXTRA -no-outer -x "http://$OP" -a "$ACCOUNT"
 	rc=$?
 	if ok "$rc"; then
-		log "account registered (opera-proxy)"
-		exit 0
+		registered "opera-proxy"
 	fi
 	log "stage 3 failed (engine rc=$rc)"
 else

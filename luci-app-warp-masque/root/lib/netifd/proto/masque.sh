@@ -11,6 +11,7 @@
 #           option ipv6 '0'                       # also assign the IPv6 address
 #           option defaultroute '0'               # 1: route everything through it
 #           option pq '0'                         # 1: post-quantum key exchange
+#           option fallback '1'                   # 0: only the endpoints above
 #
 # The engine (/usr/bin/warp-masque tunnel) creates the TUN device, connects and
 # reports the interface up through /lib/netifd/warp-masque-up. netifd keeps it
@@ -25,6 +26,9 @@
 WM_BIN=/usr/bin/warp-masque
 WM_ACCOUNT=/etc/warp-masque.json
 WM_HOOK=/lib/netifd/warp-masque-up
+WM_RUNDIR=/tmp/warp-masque-state
+# What the engine's -fallback tries, for the host routes below.
+WM_SPARE="162.159.198.1:443 162.159.198.2:443 162.159.199.1:443 162.159.199.2:443"
 
 proto_masque_init_config() {
 	no_device=1
@@ -37,12 +41,13 @@ proto_masque_init_config() {
 	proto_config_add_boolean "ipv6"
 	proto_config_add_boolean "defaultroute"
 	proto_config_add_boolean "pq"
+	proto_config_add_boolean "fallback"
 }
 
 proto_masque_setup() {
 	local config="$1"
-	local account endpoint transport sni mtu ipv6 defaultroute pq
-	json_get_vars account endpoint transport sni mtu ipv6 defaultroute pq
+	local account endpoint transport sni mtu ipv6 defaultroute pq fallback
+	json_get_vars account endpoint transport sni mtu ipv6 defaultroute pq fallback
 
 	[ -n "$account" ] || account="$WM_ACCOUNT"
 	# Over HTTP/2 the .1 addresses do not take MASQUE, the .2 ones do.
@@ -76,8 +81,9 @@ proto_masque_setup() {
 	# With a default route through the tunnel the endpoint itself must still be
 	# reached the old way.
 	if [ "$defaultroute" = 1 ]; then
-		local ep host
-		for ep in $(echo "$endpoint" | tr ',' ' '); do
+		local ep host spare=
+		[ "$fallback" = 0 ] || spare="$WM_SPARE"
+		for ep in $(echo "$endpoint" | tr ',' ' ') $spare; do
 			host="${ep%:*}"
 			host="${host#[}"
 			host="${host%]}"
@@ -89,10 +95,13 @@ proto_masque_setup() {
 	proto_export "USE_IPV6=${ipv6:-0}"
 	proto_export "DEFAULTROUTE=${defaultroute:-0}"
 
+	mkdir -p "$WM_RUNDIR"
 	set -- "$WM_BIN" tunnel -a "$account" -e "$endpoint" -p "$proto" \
-		-dev "$dev" -mtu "$mtu" -hook "$WM_HOOK"
+		-dev "$dev" -mtu "$mtu" -hook "$WM_HOOK" \
+		-state "$WM_RUNDIR/tunnel-$config.json"
 	[ -n "$sni" ] && set -- "$@" -masque-sni "$sni"
 	[ "$pq" = 1 ] && set -- "$@" -masque-pq
+	[ "$fallback" = 0 ] || set -- "$@" -fallback
 	proto_run_command "$config" "$@"
 }
 

@@ -6,7 +6,6 @@
 				"luci.warpmasque": [
 					"accountStatus",
 					"registerLog",
-					"confBase",
 					"version",
 					"getSettings",
 					"scanStatus",
@@ -19,6 +18,7 @@
 		"write": {
 			"ubus": {
 				"luci.warpmasque": [
+					"confBase",
 					"register",
 					"renewAccount",
 					"deleteAccount",
