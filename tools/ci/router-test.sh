@@ -39,6 +39,12 @@ else
 fi
 [ -e /usr/bin/warp-masque ] && fail "the package installed on a foreign architecture"
 
+# For the checks below; the package itself does not need it.
+if ! command -v curl >/dev/null; then
+	if [ "$PM" = apk ]; then apk add curl; else opkg install curl; fi 2>&1 | tail -n 2
+	command -v curl >/dev/null || { echo "no curl for the checks"; exit 1; }
+fi
+
 # From here on the container passes for a Routerich router: its CPU runs
 # cortex-a53 code. Once opkg.conf names any arch, only the named ones count, so
 # all of them are listed.

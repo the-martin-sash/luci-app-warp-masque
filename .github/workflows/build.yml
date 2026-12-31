@@ -215,11 +215,11 @@ jobs:
           set -e
           mkdir -p rr
           feed=https://packages.routerich.ru/24.10/mediatek/filogic/routerich
-          curl -fsSL --retry 4 --retry-all-errors "$feed/Packages" > rr/Packages
+          curl -fsSL --retry 8 --retry-delay 10 --retry-all-errors "$feed/Packages" > rr/Packages
           f=$(awk '/^Package: luci-app-rrws$/{p=1} p&&/^Filename:/{print $2; exit}' rr/Packages)
           echo "luci-app-rrws: $f"
           [ -n "$f" ]
-          curl -fsSL --retry 4 --retry-all-errors -o "rr/$f.part" "$feed/$f"
+          curl -fsSL --retry 8 --retry-delay 10 --retry-all-errors -o "rr/$f.part" "$feed/$f"
           mv "rr/$f.part" "rr/$f"
           ls -la rr
 
