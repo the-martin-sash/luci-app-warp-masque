@@ -205,6 +205,14 @@ uci show firewall | grep -E "name='masque'|network='masque'|dest='masque'" || fa
 wait_log 'Connected to MASQUE server' "$m" 60 || fail "h3: no connection"
 check_iface h3
 grep -q '"link": "connected"' /tmp/ifstatus.json || fail "h3: the engine does not report its state"
+i=0
+until ubus call $OBJ ifaceStatus | grep -q '"exit_ip": "[0-9]'; do
+	i=$((i + 2))
+	[ $i -gt 40 ] && { fail "h3: the exit address is not known"; break; }
+	sleep 2
+done
+ubus call $OBJ ifaceStatus | grep -E '"(exit_ip|country|node)"'
+ubus call $OBJ ifaceStatus | grep -q '"country": "[A-Z][A-Z]"' || fail "h3: the exit country is not known"
 uci show firewall | grep -q "masq6='1'" || fail "no IPv6 masquerading in the zone"
 
 # Each default address on its own: a dead one would hide behind its spare.
@@ -298,6 +306,19 @@ step "the block is lifted: connected again"
 nft delete table inet wmtest
 wait_link connected 120 || fail "block: no connection after the block"
 check_iface unblocked
+
+step "the report: complete and without keys"
+ubus call $OBJ saveOpts '{"sites":"my-own-site.example"}' >/dev/null
+ubus call $OBJ report | sed 's/\\n/\n/g' > /tmp/report.txt
+ubus call $OBJ saveOpts '{"sites":""}' >/dev/null
+head -n 60 /tmp/report.txt
+for x in '== packages' '== interface' '== last scan' '== registration' 'Connected to MASQUE' 'registered' 'exit_ip'; do
+	grep -q "$x" /tmp/report.txt || [ "$x" = 'Connected to MASQUE' ] || fail "report: no '$x'"
+done
+grep -q my-own-site /tmp/report.txt && fail "report: the user's sites are in it"
+grep -oE '"[A-Za-z0-9+/=_-]{24,}"' /etc/warp-masque.json | tr -d '"' | while read -r x; do
+	grep -qF "$x" /tmp/report.txt && echo leak
+done | grep -q leak && fail "report: a secret of the account is in it"
 
 step "a new account: the interface moves to it"
 old_id=$(ubus call $OBJ accountStatus | sed -n 's/.*"id": "\(.*\)".*/\1/p')

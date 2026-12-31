@@ -5,9 +5,11 @@ package main
 // blocks QUIC, one port or one name.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 )
 
 // Tried by -sni-auto and by the spare ways. Large Russian shops: networks that
@@ -81,7 +83,8 @@ func tunWays(endpoints []string, h2 bool, sni string, fallback bool) []tunWay {
 // whether data gets through right now.
 type tunState struct {
 	path string
-	last string
+	mu   sync.Mutex
+	cur  tunStateJSON
 }
 
 type tunStateJSON struct {
@@ -91,23 +94,50 @@ type tunStateJSON struct {
 	SNI       string `json:"sni"`
 	Kex       string `json:"kex,omitempty"`
 	Spare     bool   `json:"spare"`
+	ExitIP    string `json:"exit_ip,omitempty"`
+	Country   string `json:"country,omitempty"`
+	Node      string `json:"node,omitempty"`
 }
 
 func (s *tunState) set(state string, w tunWay, kex string) {
+	s.write(func(tunStateJSON) tunStateJSON {
+		return tunStateJSON{State: state, Endpoint: w.endpoint, Transport: w.transport(), SNI: w.sni, Kex: kex, Spare: w.spare}
+	})
+}
+
+// setExit adds what the sites see. ctx is the connection it was asked through.
+func (s *tunState) setExit(ctx context.Context, e tunExit) {
+	s.write(func(c tunStateJSON) tunStateJSON {
+		if ctx.Err() == nil {
+			c.ExitIP, c.Country, c.Node = e.IP, e.Country, e.Node
+		}
+		return c
+	})
+}
+
+func (s *tunState) write(change func(tunStateJSON) tunStateJSON) {
 	if s.path == "" {
 		return
 	}
-	b, err := json.Marshal(tunStateJSON{state, w.endpoint, w.transport(), w.sni, kex, w.spare})
-	if err != nil || string(b) == s.last {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := change(s.cur)
+	if next == s.cur {
+		return
+	}
+	b, err := json.Marshal(next)
+	if err != nil {
 		return
 	}
 	tmp := s.path + ".tmp"
 	if os.WriteFile(tmp, append(b, '\n'), 0o644) == nil && os.Rename(tmp, s.path) == nil {
-		s.last = string(b)
+		s.cur = next
 	}
 }
 
 func (s *tunState) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.path != "" {
 		_ = os.Remove(s.path)
 	}

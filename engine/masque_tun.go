@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -168,10 +169,15 @@ func runTunnelCmd(ctx context.Context, opts options) error {
 				tunLog("hook failed: %v", err)
 			}
 		}
+		connCtx, connDone := context.WithCancel(ctx)
+		if opts.stateFile != "" {
+			go watchExit(connCtx, exitClient(opts.tunDev), func(e tunExit) { state.setExit(connCtx, e) })
+		}
 		started := time.Now()
 		if err := t.live().watch(ctx, liveInterval, probeWait); ctx.Err() == nil {
 			tunLog("connection to %s lost: %v", w.endpoint, err)
 		}
+		connDone()
 		t.drop()
 		if time.Since(started) >= tunShortLife {
 			shortLives = 0
@@ -253,6 +259,12 @@ func runTunHook(path, dev string, mtu int, endpoint string) error {
 		tunLog("hook: %s", strings.TrimSpace(string(out)))
 	}
 	return err
+}
+
+// exitClient goes out through the interface itself, whatever the routes say.
+func exitClient(dev string) *http.Client {
+	d := &net.Dialer{Control: deviceControl(dev, regTunnelMSS)}
+	return &http.Client{Timeout: exitTimeout, Transport: &http.Transport{DialContext: d.DialContext, DisableKeepAlives: true}}
 }
 
 // kernelTunnel moves packets between the TUN device and the current CONNECT-IP

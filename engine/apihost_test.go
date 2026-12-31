@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -156,16 +157,36 @@ func TestMintDirect(t *testing.T) {
 		{"both refuse", []step{{true, account{}, errDown}, {true, account{}, errDown}}, "", true, errDown},
 		{"new refuses, old blocked", []step{{true, account{}, errDown}, {false, account{}, nil}}, "", false, nil},
 		{"partial, old blocked", []step{{true, part, nil}, {false, account{}, nil}}, "part", true, nil},
+		{"both blocked, split hello works", []step{{false, account{}, nil}, {false, account{}, nil}, {true, full, nil}}, "full", true, nil},
 		{"both blocked", []step{{false, account{}, nil}, {false, account{}, nil}}, "", false, nil},
 	}
 	for _, tc := range cases {
 		i := -1
 		routes := make([]apiRoute, len(tc.steps))
+		routes[1].final = true
 		a, done, err := mintDirect(routes, account{},
 			func(apiRoute) bool { i++; return tc.steps[i].reachable },
 			func(apiRoute, account) (account, error) { return tc.steps[i].a, tc.steps[i].err })
 		if a.ID != tc.wantID || done != tc.done || !errors.Is(err, tc.err) {
 			t.Errorf("%s: got %q, %v, %v", tc.name, a.ID, done, err)
+		}
+	}
+}
+
+// Talks to Cloudflare: the CI runs it with WARP_LIVE=1. A cut first packet has to
+// be understood there, or the ways that need it are of no use.
+func TestLiveAPIRoutes(t *testing.T) {
+	if os.Getenv("WARP_LIVE") == "" {
+		t.Skip("WARP_LIVE is not set")
+	}
+	for _, r := range directAPIRoutes() {
+		ok := false
+		for i := 0; i < 3 && !ok; i++ {
+			ok = apiReachable(r.client, apiDevicesReachTimeout)
+		}
+		t.Logf("%s: %v", r.host, ok)
+		if !ok {
+			t.Errorf("%s does not answer", r.host)
 		}
 	}
 }

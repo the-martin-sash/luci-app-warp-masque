@@ -525,6 +525,9 @@ function iface_status() {
 		current_sni: t.sni ?? '',
 		current_kex: t.kex ?? '',
 		spare: t.spare == true,
+		exit_ip: t.exit_ip ?? '',
+		country: t.country ?? '',
+		node: t.node ?? '',
 		fallback: command('uci -q get ' + i + '.fallback') != '0',
 		transport: command('uci -q get ' + i + '.transport') || 'h3',
 		sni: command('uci -q get ' + i + '.sni'),
@@ -556,6 +559,64 @@ function version() {
 	return { version: length(v) ? v : 'unknown' };
 }
 
+// ------------------------------------------------------------------ report --
+
+// Everything a bug report needs as one text. The account file is not part of it;
+// its secrets are cut out all the same, should a log ever hold one.
+function without_secrets(text) {
+	const a = read_json_file(ACCOUNT) ?? {};
+	const stack = [a];
+	while (length(stack)) {
+		const o = pop(stack);
+		for (let k in o) {
+			const v = o[k];
+			if (type(v) == 'object' || type(v) == 'array') push(stack, v);
+			else if (type(v) == 'string' && length(v) >= 16 && match(k, /key|token|license|secret|^id$/))
+				text = replace(text, v, '***');
+		}
+	}
+	return text;
+}
+
+function report() {
+	const s = get_settings();
+	const n = length(split_list(s.sites));
+	let opts = '';
+	for (let i = 0; i < length(SETTING_KEYS); i++) {
+		const k = SETTING_KEYS[i];
+		// The user's own sites are nobody's business.
+		opts += (i ? ' ' : '') + k + '=' + (k == 'sites' ? '(' + n + ')' : s[k]);
+	}
+	const st = iface_status();
+	const res = read_json_file(RESULT) ?? read_json_file(RESULT_SAVED) ?? {};
+	let eps = '';
+	const list = type(res.endpoints) == 'array' ? res.endpoints : [];
+	for (let i = 0; i < length(list) && i < 10; i++) {
+		const e = list[i];
+		eps += '  ' + e.endpoint + ' ' + (e.node ?? '') + ' ping ' + (e.ping_ms ?? '?') + ' ms, tunnel ' + (e.tun_ping_ms ?? '?') +
+			' ms, tg ' + (e.tg_dcs ?? 0) + ', youtube ' + (e.youtube ? (e.youtube.ok ? 'ok' : 'no') : '-') + (e.torn ? ', torn' : '') + '\n';
+	}
+	const text = 'luci-app-warp-masque ' + version().version + ', ' + stamp() + '\n' +
+		command("cat /tmp/sysinfo/model 2>/dev/null") + '\n' +
+		command(". /etc/openwrt_release 2>/dev/null; echo \"$DISTRIB_DESCRIPTION, $DISTRIB_TARGET, $DISTRIB_ARCH\"; uname -r") + '\n' +
+		command("df -h /overlay 2>/dev/null | tail -n 1") + '\n' +
+		command("free | sed -n 2p") + '\n' +
+		command("uptime") + '\n' +
+		'\n== packages\n' +
+		command("{ opkg list-installed 2>/dev/null || apk list -I 2>/dev/null | cut -d' ' -f1; } | grep -E '^(luci-app-)?(podkop|zeroblock|rrws|warp-masque|sing-box|opera-proxy|pbr|firewall4|netifd|kmod-tun|amneziawg-tools)'") + '\n' +
+		'\n== account\n' + (account_status().registered ? 'registered' : 'none') + '\n' +
+		'\n== settings\n' + opts + '\n' +
+		'\n== interface\n' + command('uci -q show network.' + IFACE) + '\n' +
+		(st.configured ? 'up=' + st.up + ' pending=' + st.pending + ' error=' + st.error + ' uptime=' + st.uptime + '\n' : 'not configured\n') +
+		(read_file(TUN_STATE) ?? '') +
+		'\n== last scan: ' + (res.proto ?? 'none') + ', SNI ' + (res.sni ?? '-') + ', ' + (res.working ?? 0) + ' of ' + (res.probed ?? 0) + '\n' + eps +
+		'\n== system log\n' + command("logread -e masque 2>/dev/null | tail -n 80") + '\n' +
+		'\n== registration\n' + tail_text(REG_LOG, 6000) +
+		'\n== scan\n' + tail_text(LOG, 6000) +
+		'\n== calls\n' + tail_text(RPC_LOG, 2000);
+	return { report: without_secrets(text) };
+}
+
 // ------------------------------------------------------------------- table --
 
 const methods = {
@@ -585,6 +646,7 @@ const methods = {
 	},
 	ifaceStatus: { call: function() { return iface_status(); } },
 	ifaceDown: { call: function() { return iface_down(); } },
+	report: { call: function() { return report(); } },
 };
 
 return { 'luci.warpmasque': methods };

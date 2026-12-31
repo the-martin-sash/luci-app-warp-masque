@@ -29,6 +29,7 @@ const (
 	apiPinnedDialStep = 300 * time.Millisecond
 	// Every address, DNS and the TLS handshake have to fit.
 	apiDevicesReachTimeout = 8 * time.Second
+	apiSplitReachTimeout   = 4 * time.Second
 )
 
 type apiDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -38,19 +39,36 @@ type apiRoute struct {
 	host   string
 	client *http.Client
 	reach  time.Duration
+	// final: an error answered here is the API's own word, other ways would only
+	// hear it again.
+	final bool
 }
 
-// directAPIRoutes lists the direct ways in the order they are tried.
+// directAPIRoutes lists the direct ways in the order they are tried: both names
+// as they are, then with the first packet cut in two.
 func directAPIRoutes() []apiRoute {
 	devices := regTransport(nil)
 	devices.DialContext = pinnedDial(devices.DialContext, apiHostDevices, apiDevicesAddrs, apiPinnedDialStep)
-	return []apiRoute{
+	routes := []apiRoute{
 		{apiHostDevices, &http.Client{
 			Timeout:   registerTimeout,
 			Transport: apiHostTripper{host: apiHostDevices, rt: devices},
-		}, apiDevicesReachTimeout},
-		{apiHost, &http.Client{Timeout: registerTimeout, Transport: regTransport(nil)}, apiReachTimeout},
+		}, apiDevicesReachTimeout, false},
+		{apiHost, &http.Client{Timeout: registerTimeout, Transport: regTransport(nil)}, apiReachTimeout, true},
 	}
+	for _, mode := range []helloCut{cutRecords, cutSegments} {
+		d := regTransport(nil)
+		d.DialContext = splitDial(pinnedDial(d.DialContext, apiHostDevices, apiDevicesAddrs, apiPinnedDialStep), apiHostDevices, mode)
+		old := regTransport(nil)
+		old.DialContext = splitDial(old.DialContext, apiHost, mode)
+		routes = append(routes,
+			apiRoute{apiHostDevices + " (" + mode.String() + ")", &http.Client{
+				Timeout:   registerTimeout,
+				Transport: apiHostTripper{host: apiHostDevices, rt: d},
+			}, apiSplitReachTimeout, false},
+			apiRoute{apiHost + " (" + mode.String() + ")", &http.Client{Timeout: registerTimeout, Transport: old}, apiSplitReachTimeout, true})
+	}
+	return routes
 }
 
 // apiHostTripper sends requests made for apiHost to another name of the API.
@@ -145,14 +163,13 @@ func pinnedDial(dial apiDialFunc, host string, addrs []string, step time.Duratio
 
 // mintDirect registers over the first route that answers and finishes the
 // account. done is false when no route settled it and the caller has to go on
-// with the relay or the tunnel. An error is final only from the last route:
-// that is the old name answering, as before.
+// with the relay or the tunnel. An error is final only from the old name.
 func mintDirect(routes []apiRoute, existing account,
 	reachable func(apiRoute) bool,
 	mint func(apiRoute, account) (account, error),
 ) (a account, done bool, err error) {
 	partial := false
-	for i, r := range routes {
+	for _, r := range routes {
 		if !reachable(r) {
 			continue
 		}
@@ -165,7 +182,7 @@ func mintDirect(routes []apiRoute, existing account,
 			existing, partial = got, true
 			continue
 		}
-		if i == len(routes)-1 && !partial {
+		if r.final && !partial {
 			return account{}, true, err
 		}
 	}

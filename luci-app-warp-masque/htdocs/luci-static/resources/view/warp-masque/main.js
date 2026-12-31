@@ -31,6 +31,7 @@ var callLog       = rpc.declare({ object: OBJ, method: 'scanLog' });
 var callApply     = rpc.declare({ object: OBJ, method: 'ifaceApply',
 	params: [ 'endpoint', 'transport', 'sni', 'pq', 'ipv6', 'fallback' ] });
 var callIfStatus  = rpc.declare({ object: OBJ, method: 'ifaceStatus' });
+var callReport    = rpc.declare({ object: OBJ, method: 'report' });
 var callIfDown    = rpc.declare({ object: OBJ, method: 'ifaceDown' });
 
 function badge(text, color) {
@@ -58,6 +59,15 @@ function checkbox(name, on, text) {
 	l.appendChild(c);
 	l.appendChild(document.createTextNode(' ' + text));
 	return { box: c, label: l };
+}
+
+// "FI" -> "Финляндия (FI)" where the browser knows names.
+function countryName(code) {
+	try {
+		var n = new Intl.DisplayNames([ 'ru' ], { type: 'region' }).of(code);
+		if (n && n !== code) return n + ' (' + code + ')';
+	} catch (e) {}
+	return code;
 }
 
 function copyText(txt, btn) {
@@ -564,6 +574,8 @@ return view.extend({
 			if (st.sni) row('SNI', st.sni);
 			row('Обмен ключами', !st.pq ? 'P-256' : (st.current_kex === 'P-256' ? 'P-256 (с пост-квантовым не подключился)' : 'пост-квантовый (X25519MLKEM768)'));
 			if (st.address) row('Адрес', st.address + (st.device ? ' на ' + st.device : '') + (st.ipv6 ? ' + IPv6' : ''));
+			if (st.up && !broken && st.exit_ip)
+				row('Сайты видят', st.exit_ip + (st.country ? ', ' + countryName(st.country) : '') + (st.node ? ', узел Cloudflare ' + st.node : ''));
 			if (st.up && st.uptime) row('Время работы', Math.floor(st.uptime / 60) + ' мин');
 			if (st.error) row('Ошибка', st.error);
 			if (!st.handler) row('netifd', 'протокол masque ещё не загружен — сеть перезапустится при создании интерфейса');
@@ -605,6 +617,31 @@ return view.extend({
 		var btn = E('button', { 'class': 'btn cbi-button' }, 'Обновить');
 		btn.addEventListener('click', function() { self.refreshLog(); });
 		sec.appendChild(btn);
+		var rep = E('button', { 'class': 'btn cbi-button cbi-button-action', style: 'margin-left:4px' }, 'Скопировать отчёт');
+		var note = hint('Отчёт: версия, модель роутера, состояние интерфейса, итог скана и журналы. Ключей аккаунта и списка своих доменов в нём нет.');
+		var box = E('textarea', { readonly: 'readonly', name: 'report', style: 'display:none;width:100%;height:220px;font-family:monospace;font-size:11px;margin-top:6px' });
+		rep.addEventListener('click', function() {
+			rep.disabled = true;
+			callReport().then(function(r) {
+				rep.disabled = false;
+				if (!r || !r.report) { note.textContent = 'Не удалось собрать отчёт.'; return; }
+				box.value = r.report;
+				box.style.display = '';
+				box.focus();
+				box.select();
+				// Over plain http the browser may refuse: the text stays selected then.
+				var ok = false;
+				try { ok = document.execCommand('copy'); } catch (e) {}
+				note.textContent = ok ? 'Отчёт скопирован, его можно вставить в сообщение.'
+					: 'Браузер не дал скопировать сам: текст выделен, нажмите Ctrl+C.';
+			}, function() {
+				rep.disabled = false;
+				note.textContent = 'Не удалось собрать отчёт.';
+			});
+		});
+		sec.appendChild(rep);
+		sec.appendChild(note);
+		sec.appendChild(box);
 		sec.appendChild(this.logBox);
 		this.refreshLog();
 		return sec;

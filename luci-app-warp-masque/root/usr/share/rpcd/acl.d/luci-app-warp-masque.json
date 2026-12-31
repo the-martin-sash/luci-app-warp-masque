@@ -11,7 +11,8 @@
 					"scanStatus",
 					"scanResult",
 					"scanLog",
-					"ifaceStatus"
+					"ifaceStatus",
+					"report"
 				]
 			}
 		},

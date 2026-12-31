@@ -46,6 +46,13 @@ jobs:
           go vet ./...
           go test ./...
 
+      # Cloudflare's API over both names, with the first packet whole and cut.
+      - name: Live API routes
+        working-directory: engine
+        env:
+          WARP_LIVE: "1"
+        run: go test -run TestLiveAPIRoutes -count=1 -v .
+
       # Cloudflare limits registrations per address, so a refusal of a shared
       # GitHub runner does not fail the build; the log shows which name answered.
       - name: Live WARP registration

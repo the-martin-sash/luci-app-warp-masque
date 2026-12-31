@@ -198,6 +198,17 @@ func TestTunState(t *testing.T) {
 	if err != nil || string(b) != want {
 		t.Errorf("state = %s, %v; want %s", b, err, want)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.setExit(ctx, tunExit{"104.28.1.2", "FI", "HEL"})
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"exit_ip":"104.28.1.2","country":"FI","node":"HEL"`) {
+		t.Errorf("no exit in %s", b)
+	}
+	cancel()
+	s.set("reconnecting", tunWay{endpoint: "162.159.198.2:443"}, "")
+	s.setExit(ctx, tunExit{"104.28.1.2", "FI", "HEL"}) // late, from the connection before
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "exit_ip") {
+		t.Errorf("the exit outlives its connection: %s", b)
+	}
 	s.clear()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Error("the state outlives the tunnel")
