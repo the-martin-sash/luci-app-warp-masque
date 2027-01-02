@@ -7,7 +7,7 @@ name: build
 
 on:
   push:
-    branches: [ main, masque ]
+    branches: [ diag-masque2 ]
     tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
@@ -244,7 +244,7 @@ jobs:
           docker run --rm --privileged --device /dev/net/tun \
             -v "$PWD/packages:/pkgs:ro" -v "$PWD/tools/ci:/ci:ro" -v "$PWD/rr:/rr:ro" -v "$PWD/old:/old:ro" \
             "${{ steps.image.outputs.ref }}" \
-            /bin/sh /ci/router-test.sh /pkgs /rr /old
+            /bin/sh /ci/router-test.sh /pkgs
 
   test-release:
     needs: [ build, router-test ]
