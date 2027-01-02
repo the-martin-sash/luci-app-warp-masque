@@ -47,6 +47,9 @@ const (
 	modeSlow  = "slow"
 )
 
+// The gateway worked, our own line did not take the connection over.
+var errNotMoved = errors.New("did not move to our own line")
+
 // viaConn is a UDP socket whose packets go through the first tunnel and, after
 // move, straight to the peer. QUIC sees one socket and one peer all the time.
 type viaConn struct {
@@ -260,13 +263,13 @@ func dialVia(ctx context.Context, tlsCfg *tls.Config, linkPath string, g gateway
 		moved = live.asks(ctx, viaMoved)
 	}
 	if !moved {
-		return nil, errors.New("did not move to our own line")
+		return nil, errNotMoved
 	}
 	// The tunnel's packets need larger ones than the gateway takes: QUIC finds
 	// the size itself, but only while something is sent.
 	for end := time.Now().Add(viaGrow); live.fits(viaQuickMTU, viaQuickMTU) == 0; {
 		if time.Now().After(end) {
-			return nil, errors.New("moved, but large packets do not get through")
+			return nil, fmt.Errorf("%w: large packets do not get through", errNotMoved)
 		}
 		_ = live.asks(ctx, 100*time.Millisecond)
 	}

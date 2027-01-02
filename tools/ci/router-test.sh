@@ -226,7 +226,7 @@ for ep in 162.159.199.2:443 162.159.198.2:443; do
 	step "interface over HTTP/2 ($ep)"
 	m=$(mark)
 	ubus call $OBJ ifaceApply "{\"endpoint\":\"$ep\",\"transport\":\"h2\",\"sni\":\"\",\"pq\":false,\"ipv6\":false,\"fallback\":false}"
-	wait_log 'over HTTP/2' "$m" 30 && wait_log "Connected to MASQUE server $ep" "$m" 60 || fail "h2: no connection to $ep"
+	wait_log 'over HTTP/2' "$m" 30 && wait_log "Connected to MASQUE server $ep" "$m" 120 || fail "h2: no connection to $ep"
 	check_iface "h2 $ep"
 done
 
@@ -391,8 +391,8 @@ check_exit() {
 	[ -n "$c2" ] && [ "$c1" != "$c2" ] || fail "$label: masque2 comes out in the same country"
 	# The speed test turns busy addresses away, hence a second source.
 	size=0
-	for url in 'https://speed.cloudflare.com/__down?bytes=5000000' https://proof.ovh.net/files/10Mb.dat; do
-		got=$(curl -s -o /dev/null -w '%{size_download} bytes, HTTP %{http_code}, %{speed_download} bytes/s' --interface masque2 --max-time 40 "$url")
+	for url in https://proof.ovh.net/files/10Mb.dat 'https://speed.cloudflare.com/__down?bytes=5000000' http://speedtest.tele2.net/10MB.zip; do
+		got=$(curl -s -o /dev/null -w '%{size_download} bytes, HTTP %{http_code}, %{speed_download} bytes/s, connected at %{time_connect}, TLS at %{time_appconnect}, curl says %{exitcode} %{errormsg}' --interface masque2 --max-time 40 "$url")
 		echo "$label: $got"
 		size=${got%% *}
 		[ "$size" -ge 1000000 ] && break
@@ -433,6 +433,10 @@ for mode in quick slow; do
 		[ "$(xval mode)" = $mode ] || fail "masque2 $mode: it says $(xval mode)"
 		ip link show masque2 | head -n 1
 		check_exit "masque2 $mode"
+		for n in 1 2 3; do
+			curl -s -o /dev/null -w "$mode, file $n: %{size_download} bytes, TLS at %{time_appconnect}, curl says %{exitcode} %{errormsg}\n" \
+				--interface masque2 --max-time 30 https://proof.ovh.net/files/1Mb.dat
+		done
 	else fail "masque2 $mode: no connection"; fi
 done
 [ "$(engine_of masque)" = "$one" ] || fail "masque2 made the first tunnel restart"

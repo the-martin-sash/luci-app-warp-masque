@@ -165,6 +165,7 @@ func (s *second) open(ctx context.Context, first tunStateJSON) (*viaSession, err
 	}
 
 	var why error
+	moveFailed := false
 	try := func(g gateway, quick bool) *viaSession {
 		name := modeSlow
 		if quick {
@@ -175,6 +176,7 @@ func (s *second) open(ctx context.Context, first tunStateJSON) (*viaSession, err
 		if err != nil {
 			why = fmt.Errorf("%s, %s way: %w", g.country, name, err)
 			tunLog("%v", why)
+			moveFailed = moveFailed || quick && (errors.Is(err, errNotMoved) || errors.Is(err, errOwnCountry))
 			return nil
 		}
 		return v
@@ -200,7 +202,10 @@ func (s *second) open(ctx context.Context, first tunStateJSON) (*viaSession, err
 			if _, up := firstTunnel(s.opts.viaState); !up {
 				return nil, errors.New("the first tunnel is gone")
 			}
-			s.quickRest = time.Now().Add(secondQuickRest)
+			// A gateway that is down says nothing about the quick way.
+			if moveFailed {
+				s.quickRest = time.Now().Add(secondQuickRest)
+			}
 		}
 	}
 	if mode != modeQuick {
