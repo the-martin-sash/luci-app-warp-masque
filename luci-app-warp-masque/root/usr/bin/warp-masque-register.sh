@@ -43,6 +43,10 @@ registered() {
 	log "account registered ($1)"
 	for s in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.proto='masque'\$/\1/p"); do
 		[ "$(uci -q get "network.$s.auto")" = 0 ] && continue
+		# The second interface has an account of its own.
+		[ -n "$(uci -q get "network.$s.via")" ] && continue
+		a=$(uci -q get "network.$s.account")
+		[ -z "$a" ] || [ "$a" = "$ACCOUNT" ] || continue
 		log "restarting interface $s with the new account"
 		ifup "$s" >/dev/null 2>&1
 	done

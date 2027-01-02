@@ -97,6 +97,10 @@ type tunStateJSON struct {
 	ExitIP    string `json:"exit_ip,omitempty"`
 	Country   string `json:"country,omitempty"`
 	Node      string `json:"node,omitempty"`
+	// The second interface only.
+	Mode    string `json:"mode,omitempty"`    // quick or slow
+	Gateway string `json:"gateway,omitempty"` // its country
+	Error   string `json:"error,omitempty"`
 }
 
 func (s *tunState) set(state string, w tunWay, kex string) {

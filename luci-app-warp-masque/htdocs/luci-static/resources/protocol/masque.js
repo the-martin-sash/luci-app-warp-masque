@@ -54,6 +54,47 @@ return network.registerProtocol('masque', {
 	renderFormOptions: function(s) {
 		var o;
 
+		// LuCI adds its own "Use default gateway" to every protocol, ticked when
+		// the option is absent, and drops the option when it is ticked. For masque
+		// an absent option means "no default route", so show it unticked and always
+		// write the choice down.
+		var taboption = s.taboption;
+		s.taboption = function(tab, cls, name) {
+			var opt = taboption.apply(this, arguments);
+			if (name === 'defaultroute') {
+				opt.rmempty = false;
+				opt.cfgvalue = function(section_id) {
+					return uci.get('network', section_id, 'defaultroute') || '0';
+				};
+			}
+			return opt;
+		};
+
+		// The second interface connects from inside the first one: nothing of the
+		// settings below is used then.
+		if (uci.get('network', this.sid, 'via')) {
+			o = s.taboption('general', form.ListValue, 'exit_country', 'Страна выхода',
+				'Страна, которую видят сайты. Автоматически – первая подходящая, кроме вашей.');
+			o.value('auto', 'Автоматически');
+			o.value('FI', 'Финляндия');
+			o.value('GB', 'Великобритания');
+			o.value('NL', 'Нидерланды');
+			o.value('DE', 'Германия');
+			o.value('US', 'США');
+			o.default = 'auto';
+			o.rmempty = false;
+
+			o = s.taboption('general', form.ListValue, 'exit_mode', 'Режим',
+				'Быстрый: через шлюз идёт только подключение, дальше трафик идёт по вашей линии напрямую. ' +
+				'Медленный: через шлюз идёт весь трафик. Автоматически – сначала быстрый, если не получился, медленный.');
+			o.value('auto', 'Автоматически');
+			o.value('quick', 'Только быстрый');
+			o.value('slow', 'Только медленный');
+			o.default = 'auto';
+			o.rmempty = false;
+			return;
+		}
+
 		o = s.taboption('general', form.DynamicList, 'endpoint', 'Эндпоинты',
 			'IP:порт. Первый – основной, следующие – запасные: на них туннель переходит, если текущий не отвечает. ' +
 			'Рабочие адреса находит сканер: Службы → WARP MASQUE.');
@@ -98,21 +139,5 @@ return network.registerProtocol('masque', {
 		o = s.taboption('advanced', form.Value, 'mtu', 'MTU');
 		o.placeholder = '1280';
 		o.datatype = 'range(1280,1500)';
-
-		// LuCI adds its own "Use default gateway" to every protocol, ticked when
-		// the option is absent, and drops the option when it is ticked. For masque
-		// an absent option means "no default route", so show it unticked and always
-		// write the choice down.
-		var taboption = s.taboption;
-		s.taboption = function(tab, cls, name) {
-			var opt = taboption.apply(this, arguments);
-			if (name === 'defaultroute') {
-				opt.rmempty = false;
-				opt.cfgvalue = function(section_id) {
-					return uci.get('network', section_id, 'defaultroute') || '0';
-				};
-			}
-			return opt;
-		};
 	}
 });

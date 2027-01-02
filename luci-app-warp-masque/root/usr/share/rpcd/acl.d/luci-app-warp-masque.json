@@ -12,6 +12,7 @@
 					"scanResult",
 					"scanLog",
 					"ifaceStatus",
+					"exitStatus",
 					"report"
 				]
 			}
@@ -28,7 +29,10 @@
 					"scanStop",
 					"scanResultClear",
 					"ifaceApply",
-					"ifaceDown"
+					"ifaceDown",
+					"exitApply",
+					"exitDown",
+					"exitDelete"
 				]
 			}
 		}

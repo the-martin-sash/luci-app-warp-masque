@@ -13,6 +13,16 @@
 #           option pq '0'                         # 1: post-quantum key exchange
 #           option fallback '1'                   # 0: only the endpoints above
 #
+# The second interface, with its way out in another country. It connects from
+# inside the first one; endpoint, transport and sni are not used then:
+#
+#   config interface 'masque2'
+#           option proto 'masque'
+#           option via 'masque'                   # the first interface
+#           option account '/etc/warp-masque2.json'
+#           option exit_country 'auto'            # or FI, GB, NL, DE, US
+#           option exit_mode 'auto'               # or quick, slow
+#
 # The engine (/usr/bin/warp-masque tunnel) creates the TUN device, connects and
 # reports the interface up through /lib/netifd/warp-masque-up. netifd keeps it
 # running and restarts it when it exits.
@@ -25,6 +35,7 @@
 
 WM_BIN=/usr/bin/warp-masque
 WM_ACCOUNT=/etc/warp-masque.json
+WM_ACCOUNT2=/etc/warp-masque2.json
 WM_HOOK=/lib/netifd/warp-masque-up
 WM_RUNDIR=/tmp/warp-masque-state
 # What the engine's -fallback tries, for the host routes below.
@@ -42,13 +53,25 @@ proto_masque_init_config() {
 	proto_config_add_boolean "defaultroute"
 	proto_config_add_boolean "pq"
 	proto_config_add_boolean "fallback"
+	proto_config_add_string "via"
+	proto_config_add_string "exit_country"
+	proto_config_add_string "exit_mode"
 }
 
 proto_masque_setup() {
 	local config="$1"
-	local account endpoint transport sni mtu ipv6 defaultroute pq fallback
+	local account endpoint transport sni mtu ipv6 defaultroute pq fallback via exit_country exit_mode
 	json_get_vars account endpoint transport sni mtu ipv6 defaultroute pq fallback
 
+	# Read here and not from netifd: it learns the option names of a protocol when
+	# it starts, so after an upgrade it would pass the old ones only.
+	via="$(uci -q get "network.$config.via")"
+	if [ -n "$via" ]; then
+		exit_country="$(uci -q get "network.$config.exit_country")"
+		exit_mode="$(uci -q get "network.$config.exit_mode")"
+		[ -n "$account" ] || account="$WM_ACCOUNT2"
+		endpoint= transport=h3 sni= mtu=1280 ipv6=0 pq=0 fallback=1
+	fi
 	[ -n "$account" ] || account="$WM_ACCOUNT"
 	# Over HTTP/2 the .1 addresses do not take MASQUE, the .2 ones do.
 	if [ -z "$endpoint" ]; then
@@ -99,6 +122,13 @@ proto_masque_setup() {
 	set -- "$WM_BIN" tunnel -a "$account" -e "$endpoint" -p "$proto" \
 		-dev "$dev" -mtu "$mtu" -hook "$WM_HOOK" \
 		-state "$WM_RUNDIR/tunnel-$config.json"
+	if [ -n "$via" ]; then
+		proto_run_command "$config" "$@" \
+			-via "$WM_RUNDIR/link-$via.sock" -via-state "$WM_RUNDIR/tunnel-$via.json" \
+			-gateway "${exit_country:-auto}" -exit-mode "${exit_mode:-auto}"
+		return
+	fi
+	set -- "$@" -link "$WM_RUNDIR/link-$config.sock"
 	[ -n "$sni" ] && set -- "$@" -masque-sni "$sni"
 	[ "$pq" = 1 ] && set -- "$@" -masque-pq
 	[ "$fallback" = 0 ] || set -- "$@" -fallback

@@ -38,6 +38,11 @@ Changes made (Apache-2.0, section 4b). Code comments that start with
   country the sites see.
 - engine: registration also tries both API names with the first TLS packet cut
   in two (hellosplit.go, the method of WM).
+- engine: a second tunnel with its way out in another country (tunlink.go,
+  tungate.go, tunvia.go, tunsecond.go): connects from inside the first one
+  through a public NAT64 gateway and then moves the same QUIC connection to the
+  router's own line. Taken over from WM; the idea of the gateways comes from
+  Aether (https://github.com/CluvexStudio/Aether).
 - netifd protocol handler "masque" (/lib/netifd/proto/masque.sh) and its up
   hook (/lib/netifd/warp-masque-up): the tunnel as the router interface
   "masque" with a firewall zone of its own, and its LuCI protocol file

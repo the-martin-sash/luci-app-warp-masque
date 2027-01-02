@@ -54,4 +54,17 @@ assert.strictEqual(opts.fallback.default, '1', 'an absent option means on, as in
 conf.defaultroute = '1';
 assert.strictEqual(dr.cfgvalue('masque'), '1');
 
+// The second interface: only the country and the mode.
+const conf1 = Object.assign({}, conf);
+conf.via = 'masque';
+const opts2 = {};
+const s2 = { taboption(tab, cls, name) { return opts2[name] = { values: [], value(v) { this.values.push(v); }, depends() {} }; } };
+Object.assign({ sid: 'masque2', _ubus: () => null }, registered.methods).renderFormOptions(s2);
+assert.deepStrictEqual(Object.keys(opts2), [ 'exit_country', 'exit_mode' ]);
+assert.deepStrictEqual(opts2.exit_country.values, [ 'auto', 'FI', 'GB', 'NL', 'DE', 'US' ]);
+assert.deepStrictEqual(opts2.exit_mode.values, [ 'auto', 'quick', 'slow' ]);
+delete conf.defaultroute;
+assert.strictEqual(s2.taboption('advanced', form.Flag, 'defaultroute').cfgvalue('masque2'), '0');
+Object.assign(conf, conf1);
+
 console.log('luci-test: ok');

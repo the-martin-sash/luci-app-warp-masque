@@ -92,13 +92,15 @@ jobs:
           echo "ucode: backend compiles"
           # Shell scripts that run on the router.
           for f in luci-app-warp-masque/root/usr/bin/warp-masque-register.sh \
+                   luci-app-warp-masque/root/usr/bin/warp-masque-exit.sh \
                    luci-app-warp-masque/root/lib/netifd/proto/masque.sh \
                    luci-app-warp-masque/root/lib/netifd/warp-masque-up; do
             sh -n "$f"
           done
           shellcheck -s sh -S error luci-app-warp-masque/root/lib/netifd/proto/masque.sh \
             luci-app-warp-masque/root/lib/netifd/warp-masque-up \
-            luci-app-warp-masque/root/usr/bin/warp-masque-register.sh
+            luci-app-warp-masque/root/usr/bin/warp-masque-register.sh \
+            luci-app-warp-masque/root/usr/bin/warp-masque-exit.sh
           python3 -c "import json,sys;[json.load(open(f)) for f in sys.argv[1:]]" \
             luci-app-warp-masque/root/usr/share/rpcd/acl.d/*.json luci-app-warp-masque/root/usr/share/luci/menu.d/*.json
 
@@ -142,7 +144,7 @@ jobs:
           test -s "$apk"
           mkdir -p /tmp/ipk && tar -xzf "$ipk" -C /tmp/ipk
           tar -tzf /tmp/ipk/data.tar.gz | sort > /tmp/ipk/files
-          for f in ./usr/bin/warp-masque ./usr/bin/warp-masque-register.sh \
+          for f in ./usr/bin/warp-masque ./usr/bin/warp-masque-register.sh ./usr/bin/warp-masque-exit.sh \
                    ./usr/share/rpcd/ucode/luci.warpmasque \
                    ./usr/share/rpcd/acl.d/luci-app-warp-masque.json \
                    ./usr/share/luci/menu.d/warp-masque.json \

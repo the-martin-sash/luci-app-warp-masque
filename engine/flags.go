@@ -69,6 +69,11 @@ type options struct {
 	sniAuto      bool
 	fallback     bool
 	stateFile    string
+	linkPath     string
+	viaLink      string
+	viaState     string
+	gateway      string
+	exitMode     string
 	siteList     string
 	sites        []string
 	jsonOut      bool
@@ -142,6 +147,11 @@ var (
 		{"", "masque-pq", "", "offer the post-quantum key exchange; off by default"},
 		{"", "fallback", "", "when none of the endpoints works, try other ports, HTTP/2 or HTTP/3 and another SNI"},
 		{"", "state", "FILE", "keep the state of the connection in this file, as JSON"},
+		{"", "link", "SOCKET", "let a second tunnel connect from inside this one through this socket"},
+		{"", "via", "SOCKET", "be that second tunnel: connect through the -link socket of another one and a gateway abroad"},
+		{"", "via-state", "FILE", "with -via: the -state file of the first tunnel"},
+		{"", "gateway", "COUNTRY", "with -via: country of the gateway, or auto for any but our own"},
+		{"", "exit-mode", "MODE", "with -via: quick (only the connection is made through the gateway), slow (all the traffic goes through it) or auto"},
 	}}
 
 	protoGroup = flagGroup{"Protocol", []flagSpec{
@@ -374,6 +384,11 @@ func setupTunnelFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.hook, "hook", "", "")
 	fs.BoolVar(&o.fallback, "fallback", false, "")
 	fs.StringVar(&o.stateFile, "state", "", "")
+	fs.StringVar(&o.linkPath, "link", "", "")
+	fs.StringVar(&o.viaLink, "via", "", "")
+	fs.StringVar(&o.viaState, "via-state", "", "")
+	fs.StringVar(&o.gateway, "gateway", gatewayAuto, "")
+	fs.StringVar(&o.exitMode, "exit-mode", gatewayAuto, "")
 	fs.StringVar(&masqueSNI, "masque-sni", masqueDefaultSNI, "")
 	fs.BoolVar(&masquePQ, "masque-pq", false, "")
 }

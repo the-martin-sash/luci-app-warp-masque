@@ -197,7 +197,7 @@ INSTALLED_SIZE=$(( INSTALLED_KB * 1024 ))
 # MASQUE fork: kmod-tun for the MASQUE interface (the engine creates a TUN device).
 DEPENDS="libc, ca-bundle, luci-base, rpcd-mod-ucode, kmod-tun"
 
-DESC="WARP MASQUE (luci-app-warp-masque). Registers a Cloudflare WARP account with a MASQUE device, scans MASQUE endpoints over HTTP/3 and HTTP/2 and brings one up as the router interface masque (proto masque). Installs next to RR WARP Scanner. LuCI page under Services -> WARP MASQUE."
+DESC="WARP MASQUE (luci-app-warp-masque). Registers a Cloudflare WARP account with a MASQUE device, scans MASQUE endpoints over HTTP/3 and HTTP/2 and brings one up as the router interface masque (proto masque); an optional second interface masque2 comes out in another country. Installs next to RR WARP Scanner. LuCI page under Services -> WARP MASQUE."
 
 # ---------------------------------------------------------------- 3. ipk -----
 build_ipk() {
@@ -241,9 +241,11 @@ if [ "$ENGINE_WORKS" != yes ]; then
 	logger -t warp-masque "  free on /overlay: $(df -h /overlay 2>/dev/null | tail -1)"
 fi
 # Bring the interface back if this was an upgrade: the old prerm took it down.
-if [ "$(uci -q get network.masque.proto)" = masque ] && [ "$(uci -q get network.masque.auto)" != 0 ]; then
-	( sleep 2; ifup masque ) </dev/null >/dev/null 2>&1 &
-fi
+for i in masque masque2; do
+	if [ "$(uci -q get network.$i.proto)" = masque ] && [ "$(uci -q get network.$i.auto)" != 0 ]; then
+		( sleep 2; ifup $i ) </dev/null >/dev/null 2>&1 &
+	fi
+done
 exit 0
 EOF
 	chmod 755 "$WORK/postinst"
@@ -256,6 +258,7 @@ EOF
 # Only this package's processes: RR WARP Scanner's engine is /usr/bin/rrws and
 # stays untouched. The interface goes down first, so netifd does not restart a
 # tunnel whose binary is about to change or disappear.
+[ "$(uci -q get network.masque2.proto)" = masque ] && ifdown masque2 2>/dev/null
 ifdown masque 2>/dev/null
 [ -f /tmp/warp-masque-state/pid ] && kill -TERM "$(cat /tmp/warp-masque-state/pid 2>/dev/null)" 2>/dev/null
 killall warp-masque 2>/dev/null
@@ -287,15 +290,18 @@ build_apk() {
 rm -f /tmp/luci-indexcache* 2>/dev/null
 rm -rf /tmp/luci-modulecache 2>/dev/null
 # Bring the interface back if this was an upgrade: the old prerm took it down.
-if [ "$(uci -q get network.masque.proto)" = masque ] && [ "$(uci -q get network.masque.auto)" != 0 ]; then
-	( sleep 2; ifup masque ) </dev/null >/dev/null 2>&1 &
-fi
+for i in masque masque2; do
+	if [ "$(uci -q get network.$i.proto)" = masque ] && [ "$(uci -q get network.$i.auto)" != 0 ]; then
+		( sleep 2; ifup $i ) </dev/null >/dev/null 2>&1 &
+	fi
+done
 exit 0
 EOF
 	# apk runs neither of these two on an upgrade, only the -upgrade pair: without
 	# it the old engine would keep the tunnel until the next reboot.
 	cat > "$SCRIPTS/pre-deinstall" <<'EOF'
 #!/bin/sh
+[ "$(uci -q get network.masque2.proto)" = masque ] && ifdown masque2 2>/dev/null
 ifdown masque 2>/dev/null
 [ -f /tmp/warp-masque-state/pid ] && kill -TERM "$(cat /tmp/warp-masque-state/pid 2>/dev/null)" 2>/dev/null
 killall warp-masque 2>/dev/null

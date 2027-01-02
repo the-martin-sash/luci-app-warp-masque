@@ -76,7 +76,7 @@ if [ "$PM" = apk ]; then
 else
 	opkg install "$PKGS"/luci-app-warp-masque_*.ipk curl 2>&1 | tail -n 5
 fi
-for f in /usr/bin/warp-masque /usr/bin/warp-masque-register.sh /usr/share/rpcd/ucode/luci.warpmasque \
+for f in /usr/bin/warp-masque /usr/bin/warp-masque-register.sh /usr/bin/warp-masque-exit.sh /usr/share/rpcd/ucode/luci.warpmasque \
 	/lib/netifd/proto/masque.sh /lib/netifd/warp-masque-up /usr/share/luci/menu.d/warp-masque.json \
 	/www/luci-static/resources/view/warp-masque/main.js /www/luci-static/resources/protocol/masque.js /usr/share/licenses/luci-app-warp-masque/NOTICE; do
 	[ -e "$f" ] || fail "not installed: $f"
@@ -362,6 +362,115 @@ if [ -n "$OLD" ]; then
 	echo "engine pid: $before -> $after"
 	[ -n "$after" ] && [ "$before" != "$after" ] || fail "upgrade: the old engine still runs the tunnel"
 fi
+
+# ---- the second interface: another country, and the first one left in peace
+xs() { ubus call $OBJ exitStatus > /tmp/exit.json; }
+xval() { sed -n "s/^\t\"$1\": \"\(.*\)\",*/\1/p" /tmp/exit.json; }
+wait_exit() {
+	i=0
+	while [ $i -lt "$2" ]; do
+		xs
+		[ "$(xval link)" = "$1" ] && { echo "masque2 $1 after ${i}s"; return 0; }
+		sleep 2
+		i=$((i + 2))
+	done
+	grep -vE '"log"' /tmp/exit.json
+	tail -n 30 /tmp/netifd.log | grep masque2
+	return 1
+}
+# The engine of one interface, by its state file.
+engine_of() { pgrep -f "tunnel-$1.json" | head -n 1; }
+see() { curl -s --interface "$1" --max-time 25 https://www.cloudflare.com/cdn-cgi/trace; }
+check_exit() {
+	label="$1"
+	t1=$(see masque); t2=$(see masque2)
+	c1=$(echo "$t1" | sed -n 's/^loc=//p'); c2=$(echo "$t2" | sed -n 's/^loc=//p')
+	echo "$label: masque sees $c1, masque2 $c2 ($(echo "$t2" | grep -E '^(ip|colo|warp)=' | tr '\n' ' '))"
+	echo "$t2" | grep -q '^warp=on' || fail "$label: masque2 does not come out of WARP"
+	echo "$t1" | grep -q '^warp=on' || fail "$label: masque stopped working"
+	[ -n "$c2" ] && [ "$c1" != "$c2" ] || fail "$label: masque2 comes out in the same country"
+	got=$(curl -s -o /dev/null -w '%{size_download} bytes, %{speed_download} bytes/s' --interface masque2 --max-time 40 'https://speed.cloudflare.com/__down?bytes=5000000')
+	echo "$label: $got"
+	case "$got" in 5000000*) ;; *) fail "$label: 5 MB did not get through masque2" ;; esac
+}
+
+step "the second interface: not there until asked for"
+ubus call $OBJ exitStatus
+uci -q get network.masque2 && fail "masque2 exists by itself"
+ubus call $OBJ exitApply '{"country":"XX"}' | grep -q '"error"' || fail "masque2: an unknown country was taken"
+ubus call $OBJ ifaceApply '{"endpoint":"162.159.198.1:443","transport":"h3","sni":"","pq":false,"ipv6":false,"fallback":true}' >/dev/null
+sleep 2
+wait_link connected 60 || fail "masque2: no first tunnel to begin with"
+one=$(engine_of masque)
+ls -l /tmp/warp-masque-state/link-masque.sock || fail "masque2: the first tunnel offers no link"
+
+step "masque2: country chosen by itself"
+m=$(mark)
+ubus call $OBJ exitApply '{"country":"auto"}'
+uci show network.masque2
+wait_exit connected 240 || fail "masque2: no connection"
+cat /tmp/warp-masque-state/register2.log
+tail -n +"$((m + 1))" /tmp/netifd.log | grep masque2 | tail -n 20
+grep -E '"(mode|gateway|exit_ip|country|node|up)"' /tmp/exit.json
+check_exit "masque2 auto"
+uci show firewall | grep -q "network='masque' 'masque2'" || { uci show firewall; fail "masque2 is not in the zone"; }
+cmp -s /etc/warp-masque.json /etc/warp-masque2.json && fail "masque2 shares the account"
+ping -c 1 -W 3 -s 1252 -M do -I masque2 1.1.1.1 2>&1 | tail -n 2
+
+for mode in quick slow; do
+	step "masque2: only the $mode way"
+	uci set network.masque2.exit_mode=$mode
+	uci commit network
+	ubus call network reload
+	ifup masque2
+	sleep 3
+	if wait_exit connected 150; then
+		[ "$(xval mode)" = $mode ] || fail "masque2 $mode: it says $(xval mode)"
+		ip link show masque2 | head -n 1
+		check_exit "masque2 $mode"
+	else fail "masque2 $mode: no connection"; fi
+done
+[ "$(engine_of masque)" = "$one" ] || fail "masque2 made the first tunnel restart"
+
+step "masque2: a country of our choice stays chosen"
+ubus call $OBJ exitApply '{"country":"GB"}' >/dev/null
+sleep 3
+wait_exit connected 150 || fail "masque2 GB: no connection"
+[ "$(xval gateway)" = GB ] || fail "masque2 GB: it took $(xval gateway)"
+check_exit "masque2 GB"
+
+step "the first tunnel goes: masque2 waits and comes back"
+ifdown masque
+wait_exit waiting 150 || fail "masque2 does not wait for the first tunnel"
+see masque2 | grep '^ip=' && fail "masque2 lets traffic out without a tunnel"
+ifup masque
+wait_exit connected 240 || fail "masque2 did not come back"
+check_exit "masque2 back"
+
+step "the report names both, without keys"
+ubus call $OBJ report | sed 's/\\n/\n/g' > /tmp/report.txt
+sed -n '/== second interface/,/== last scan/p' /tmp/report.txt
+grep -q '== second interface' /tmp/report.txt && grep -q 'account registered' /tmp/report.txt || fail "report: nothing about masque2"
+grep -oE '"[A-Za-z0-9+/=_-]{24,}"' /etc/warp-masque2.json | tr -d '"' | while read -r x; do
+	grep -qF "$x" /tmp/report.txt && echo leak
+done | grep -q leak && fail "report: a secret of the second account is in it"
+
+step "masque2: off, on, deleted; the first one runs on"
+one=$(engine_of masque)
+ubus call $OBJ exitDown >/dev/null
+sleep 3
+[ -z "$(engine_of masque2)" ] || fail "masque2 still runs after exitDown"
+[ "$(uci -q get network.masque2.auto)" = 0 ] || fail "masque2 would start again after a reboot"
+ubus call $OBJ exitApply '{"country":"auto"}' >/dev/null
+sleep 3
+wait_exit connected 150 || fail "masque2 did not come back on"
+ubus call $OBJ exitDelete
+sleep 3
+ubus call $OBJ exitStatus
+[ -z "$(engine_of masque2)" ] && [ ! -e /etc/warp-masque2.json ] && ! uci -q get network.masque2 || fail "masque2 is not gone"
+uci show firewall | grep -q masque2 && fail "masque2 is still in the zone"
+[ -n "$one" ] && [ "$(engine_of masque)" = "$one" ] || fail "switching masque2 made the first tunnel restart"
+check_iface "after masque2"
 
 step "switch it off"
 ubus call $OBJ ifaceDown

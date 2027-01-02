@@ -69,6 +69,11 @@ func runTunnelCmd(ctx context.Context, opts options) error {
 	if opts.tunDev == "" || len(opts.tunDev) > tunMaxIfNameSize || strings.ContainsAny(opts.tunDev, "/ \t") {
 		return fmt.Errorf("-dev %q is not a valid interface name (1-%d characters)", opts.tunDev, tunMaxIfNameSize)
 	}
+	if opts.viaLink != "" {
+		if err := checkSecondOpts(opts); err != nil {
+			return err
+		}
+	}
 	mtu := opts.mtu
 	if mtu == 0 {
 		mtu = tunnelMTU
@@ -106,6 +111,20 @@ func runTunnelCmd(ctx context.Context, opts options) error {
 
 	state := &tunState{path: opts.stateFile}
 	defer state.clear()
+	if opts.viaLink != "" {
+		muteLibLog.Do(func() { log.SetOutput(io.Discard) })
+		runSecond(ctx, opts, src, t, state)
+		tunLog("Closing MASQUE session")
+		return nil
+	}
+	if opts.linkPath != "" {
+		v6, _ := netip.ParseAddr(masqueAcct.IPv6)
+		if t.link, err = newLinkServer(opts.linkPath, v6, t.inject); err != nil {
+			tunLog("no second tunnel possible: %v", err)
+		} else {
+			defer t.link.Close()
+		}
+	}
 	hooked := false
 	backoff := tunBackoffMin
 	// A failed dial moves on to the next way; a connection that worked and then
@@ -272,7 +291,8 @@ func exitClient(dev string) *http.Client {
 // scanner's masqueTunnel: a per-connection reader would be left blocked in
 // Read after a reconnect.
 type kernelTunnel struct {
-	dev io.ReadWriteCloser
+	dev  io.ReadWriteCloser
+	link *linkServer // nil without -link
 
 	mu  sync.Mutex
 	cur *masqueSession
@@ -285,6 +305,13 @@ func (t *kernelTunnel) current() *masqueSession {
 }
 
 func (t *kernelTunnel) live() *liveConn { return t.current().live }
+
+// inject sends a packet of the second tunnel.
+func (t *kernelTunnel) inject(p []byte) {
+	if s := t.current(); s != nil {
+		_, _ = s.conn.WritePacket(p)
+	}
+}
 
 func (t *kernelTunnel) pumpOut() {
 	buf := make([]byte, tunReadBuf)
@@ -317,6 +344,9 @@ func (t *kernelTunnel) connect(ctx context.Context, w tunWay, src netip.Addr) er
 		return err
 	}
 	s, err := dialMasque(ctx, cfg, w, tunDialTimeout, src, func(p []byte) error {
+		if t.link != nil && t.link.take(p) {
+			return nil
+		}
 		if _, err := t.dev.Write(p); err != nil {
 			return fmt.Errorf("write to TUN: %w", err)
 		}

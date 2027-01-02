@@ -10,6 +10,7 @@
 
 var OBJ = 'luci.warpmasque';
 var IFACE = 'masque';
+var IFACE2 = 'masque2';
 var DEFAULT_SNI = 'consumer-masque.cloudflareclient.com';
 
 var callAccount   = rpc.declare({ object: OBJ, method: 'accountStatus' });
@@ -33,6 +34,13 @@ var callApply     = rpc.declare({ object: OBJ, method: 'ifaceApply',
 var callIfStatus  = rpc.declare({ object: OBJ, method: 'ifaceStatus' });
 var callReport    = rpc.declare({ object: OBJ, method: 'report' });
 var callIfDown    = rpc.declare({ object: OBJ, method: 'ifaceDown' });
+var callExApply   = rpc.declare({ object: OBJ, method: 'exitApply', params: [ 'country' ] });
+var callExStatus  = rpc.declare({ object: OBJ, method: 'exitStatus' });
+var callExDown    = rpc.declare({ object: OBJ, method: 'exitDown' });
+var callExDelete  = rpc.declare({ object: OBJ, method: 'exitDelete' });
+
+var COUNTRIES = [ [ 'auto', 'Автоматически' ], [ 'FI', 'Финляндия' ], [ 'GB', 'Великобритания' ],
+	[ 'NL', 'Нидерланды' ], [ 'DE', 'Германия' ], [ 'US', 'США' ] ];
 
 function badge(text, color) {
 	return E('span', { style: 'background:' + color + ';color:#fff;padding:2px 8px;border-radius:3px;font-weight:600' }, text);
@@ -68,6 +76,26 @@ function countryName(code) {
 		if (n && n !== code) return n + ' (' + code + ')';
 	} catch (e) {}
 	return code;
+}
+
+// The engine's reasons for having no way out, in the page's language.
+function exitReason(text) {
+	var t = String(text || '');
+	var known = [
+		[ /own country/, 'сайты через этот шлюз видят вашу страну' ],
+		[ /needs the first tunnel on HTTP\/3/, 'быстрому режиму нужно, чтобы ' + IFACE + ' работал по HTTP/3 и IPv4' ],
+		[ /did not move|large packets/, 'не удалось перейти со шлюза на прямую линию' ],
+		[ /no handshake|no tunnel through|too slow/, 'не удалось подключиться через шлюз' ],
+		[ /does not carry|do not fit/, 'шлюз не пропускает данные' ],
+		[ /sites do not answer/, 'подключение есть, но сайты не отвечают' ],
+		[ /first tunnel/, 'нет связи с ' + IFACE ],
+		[ /no answer through the tunnel/, 'данные перестали проходить' ]
+	];
+	var where = (t.match(/^([A-Z]{2}), (quick|slow) way/) || []);
+	for (var i = 0; i < known.length; i++)
+		if (known[i][0].test(t))
+			return known[i][1] + (where[1] ? ' (' + countryName(where[1]) + ', ' + (where[2] === 'quick' ? 'быстрый' : 'медленный') + ' режим)' : '');
+	return t;
 }
 
 function copyText(txt, btn) {
@@ -185,13 +213,15 @@ return view.extend({
 
 		root.appendChild(this.renderAccount());
 		root.appendChild(this.renderIface());
+		root.appendChild(this.renderExit());
 		root.appendChild(this.renderScan());
 		root.appendChild(this.renderLog());
 
 		this.showResult(data[2] || {});
 		this.refreshIface();
+		this.refreshExit();
 		var self = this;
-		poll.add(function() { return self.refreshIface(); }, 5);
+		poll.add(function() { return Promise.all([ self.refreshIface(), self.refreshExit() ]); }, 5);
 		callScanStat().then(function(st) { if (st && st.running) self.pollScan(); });
 		if (this.acct.registering) this.pollRegister();
 		return root;
@@ -248,7 +278,7 @@ return view.extend({
 		if (a.registered) {
 			var del = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, 'Удалить аккаунт');
 			del.addEventListener('click', function() {
-				if (!window.confirm('Удалить аккаунт WARP с роутера? Интерфейс ' + IFACE + ' отключится.')) return;
+				if (!window.confirm('Удалить аккаунт WARP с роутера? Интерфейс ' + IFACE + ' отключится.' + self.exitWarning())) return;
 				callDelete().then(function() { return self.reloadAccount(); });
 			});
 			btns.appendChild(del);
@@ -531,7 +561,11 @@ return view.extend({
 			self.apply(h2 ? '162.159.198.2:443,162.159.199.2:443' : '162.159.198.1:443,162.159.198.2:443,162.159.199.1:443', h2);
 		});
 		this.downBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset' }, 'Отключить');
-		this.downBtn.addEventListener('click', function() { callIfDown().then(function() { self.refreshIface(); }); });
+		this.downBtn.addEventListener('click', function() {
+			var warn = self.exitWarning();
+			if (warn && !window.confirm('Отключить интерфейс ' + IFACE + '?' + warn)) return;
+			callIfDown().then(function() { self.refreshIface(); });
+		});
 		btns.appendChild(this.defBtn);
 		btns.appendChild(this.downBtn);
 		sec.appendChild(btns);
@@ -606,6 +640,120 @@ return view.extend({
 				: 'Интерфейс ' + IFACE + (r.created ? ' создан' : ' обновлён') + ' и подключается.'), 'info');
 			window.setTimeout(function() { self.refreshIface(); }, 3000);
 		});
+	},
+
+	// ------------------------------------------------- the second interface --
+	// What switching the first one off means for the second.
+	exitWarning: function() {
+		return this.exit && this.exit.configured && this.exit.auto
+			? ' Интерфейс ' + IFACE2 + ' подключается через него и без него не сможет подключиться.' : '';
+	},
+
+	renderExit: function() {
+		var self = this;
+		var sec = E('div', { 'class': 'cbi-section' });
+		sec.appendChild(E('h3', {}, 'Выход в другой стране (' + IFACE2 + ')'));
+		sec.appendChild(E('p', { 'class': 'cbi-section-descr' },
+			'Второй интерфейс, необязательный. Работает одновременно с «' + IFACE + '» и подключается через него: сайты видят другую страну. ' +
+			'Какие сайты куда направить, выбирается в podkop или pbr: «' + IFACE + '» или «' + IFACE2 + '». ' +
+			'У него свой аккаунт WARP, он создаётся сам. Сканировать для него ничего не нужно.'));
+		this.exBody = E('div', {}, E('em', {}, 'Загрузка…'));
+		sec.appendChild(this.exBody);
+
+		this.exCountry = E('select', { name: 'exit_country', 'class': 'cbi-input-select' });
+		COUNTRIES.forEach(function(c) { self.exCountry.appendChild(E('option', { value: c[0] }, c[1])); });
+		this.exTouched = false;
+		this.exCountry.addEventListener('change', function() { self.exTouched = true; self.drawExitButtons(); });
+		sec.appendChild(field('Страна', this.exCountry,
+			'Автоматически — первая подходящая страна, кроме вашей. Выбранная страна сама не меняется: если выхода в ней нет, ' + IFACE2 + ' ждёт, а его трафик не уходит напрямую.'));
+
+		var btns = E('div', { style: 'margin-top:8px;display:flex;gap:8px;flex-wrap:wrap' });
+		var done = function(r) {
+			if (r && r.error) ui.addNotification(null, E('p', {}, r.error), 'error');
+			self.exTouched = false;
+			return self.refreshExit();
+		};
+		this.exOn = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, 'Создать');
+		this.exOn.addEventListener('click', function() { self.exOn.disabled = true; callExApply(self.exCountry.value).then(done, done); });
+		this.exOff = E('button', { 'class': 'btn cbi-button cbi-button-reset' }, 'Отключить');
+		this.exOff.addEventListener('click', function() { callExDown().then(done, done); });
+		this.exDel = E('button', { 'class': 'btn cbi-button cbi-button-remove' }, 'Удалить');
+		this.exDel.addEventListener('click', function() {
+			if (!window.confirm('Удалить интерфейс ' + IFACE2 + ' и его аккаунт WARP? Если он выбран в podkop или pbr, замените его там.')) return;
+			callExDelete().then(done, done);
+		});
+		[ this.exOn, this.exOff, this.exDel ].forEach(function(b) { btns.appendChild(b); });
+		sec.appendChild(btns);
+		this.exit = {};
+		this.drawExitButtons();
+		return sec;
+	},
+
+	drawExitButtons: function() {
+		var st = this.exit || {};
+		var changed = this.exCountry.value !== (st.country_want || 'auto');
+		var retry = st.configured && !st.registered && !st.registering;
+		this.exOn.textContent = !st.configured ? 'Создать' : (!st.auto ? 'Включить' : retry ? 'Повторить' : 'Сменить страну');
+		this.exOn.disabled = st.configured ? (!!st.auto && !changed && !retry) : !st.base;
+		this.exOff.style.display = st.configured && st.auto ? '' : 'none';
+		this.exDel.style.display = st.configured ? '' : 'none';
+		this.exDel.disabled = !!st.registering;
+	},
+
+	refreshExit: function() {
+		var self = this;
+		return callExStatus().then(function(st) {
+			var body = self.exBody;
+			if (!body || !st) return;
+			self.exit = st;
+			if (!self.exTouched) self.exCountry.value = st.country_want || 'auto';
+			self.drawExitButtons();
+			while (body.firstChild) body.removeChild(body.firstChild);
+			if (!st.configured) {
+				body.appendChild(E('p', {}, st.base ? 'Интерфейс ещё не создан.'
+					: 'Сначала создайте интерфейс ' + IFACE + ': ' + IFACE2 + ' подключается через него.'));
+				return;
+			}
+			var on = st.link === 'connected' && st.up;
+			var wait = '#b45309', state;
+			if (!st.auto) state = badge('ВЫКЛЮЧЕН', '#b91c1c');
+			else if (st.registering) state = badge('РЕГИСТРАЦИЯ…', wait);
+			else if (!st.registered) state = badge('НЕТ АККАУНТА', '#b91c1c');
+			else if (on) state = badge('ПОДКЛЮЧЁН', '#16a34a');
+			else if (st.link === 'noexit') state = badge('НЕТ ВЫХОДА', '#b91c1c');
+			else if (st.link === 'waiting') state = badge('ЖДЁТ ' + IFACE, wait);
+			else if (st.link === 'reconnecting') state = badge('ПЕРЕПОДКЛЮЧАЕТСЯ', wait);
+			else state = badge(st.link || st.pending ? 'ПОДКЛЮЧАЕТСЯ' : 'ОТКЛЮЧЁН', st.link || st.pending ? wait : '#b91c1c');
+			var t = E('table', { 'class': 'table' });
+			var row = function(k, v) {
+				var tr = E('tr', { 'class': 'tr' });
+				tr.appendChild(E('td', { 'class': 'td left', style: 'width:180px' }, k));
+				var td = E('td', { 'class': 'td left' });
+				td.appendChild(typeof v === 'string' ? document.createTextNode(v) : v);
+				tr.appendChild(td);
+				t.appendChild(tr);
+			};
+			row('Состояние', state);
+			if (st.auto && st.registered && !st.registering) {
+				if (on) {
+					row('Режим', (st.mode === 'quick' ? 'быстрый' : 'медленный') + ', шлюз: ' + countryName(st.gateway));
+					if (st.exit_ip)
+						row('Сайты видят', st.exit_ip + (st.country ? ', ' + countryName(st.country) : '') + (st.node ? ', узел Cloudflare ' + st.node : ''));
+				} else if (st.gateway) row('Пробует шлюз', countryName(st.gateway));
+				if (!on && st.reason) row('Причина', exitReason(st.reason));
+				if (st.link === 'noexit') row('Трафик', 'ждёт и напрямую не уходит; попытки продолжаются');
+				if (on && st.uptime) row('Время работы', Math.floor(st.uptime / 60) + ' мин');
+			}
+			if (st.mode_want !== 'auto') row('Выбран режим', st.mode_want === 'quick' ? 'только быстрый' : 'только медленный');
+			row('Аккаунт WARP', st.registering ? 'создаётся' : st.registered ? 'есть, отдельный от ' + IFACE : 'не создан: зарегистрировать не получилось');
+			body.appendChild(t);
+			var log = st.registered ? st.log : st.register_log;
+			if (log) {
+				var pre = E('pre', { style: 'max-height:160px;overflow:auto;font-size:11px;white-space:pre-wrap' });
+				pre.textContent = log;
+				body.appendChild(pre);
+			}
+		}, function() {});
 	},
 
 	// ----------------------------------------------------------------- log --

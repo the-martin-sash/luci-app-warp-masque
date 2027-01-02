@@ -30,6 +30,15 @@ const TUN_STATE = RUNDIR + '/tunnel-masque.json';
 // The interface and its firewall zone. Not "warp": Routerich's own packages
 // (RR WARP Scanner, ZeroBlock) use that name for their AmneziaWG interface.
 const IFACE = 'masque';
+// The second one: connects from inside the first, comes out in another country.
+const IFACE2 = 'masque2';
+const ACCOUNT2 = '/etc/warp-masque2.json';
+const EXIT_SCRIPT = '/usr/bin/warp-masque-exit.sh';
+const EXIT_LOG = RUNDIR + '/register2.log';
+const EXIT_MARK = RUNDIR + '/registering2';
+const EXIT_PIDFILE = RUNDIR + '/register2.pid';
+const TUN_STATE2 = RUNDIR + '/tunnel-masque2.json';
+const EXIT_COUNTRIES = ['auto', 'FI', 'GB', 'NL', 'DE', 'US'];
 const ZONE = 'masque';
 const PROTO_SCRIPT = '/lib/netifd/proto/masque.sh';
 const DEFAULT_ENDPOINT = '162.159.198.1:443';
@@ -421,8 +430,12 @@ function netifd_knows_masque() {
 	return index(command('ubus call network get_proto_handlers 2>/dev/null'), '"masque"') >= 0;
 }
 
-function ensure_zone() {
-	let sec = command("uci -q show firewall | sed -n \"s/^firewall\\.\\([^.]*\\)\\.name='" + ZONE + "'$/\\1/p\" | head -1");
+function zone_section() {
+	return command("uci -q show firewall | sed -n \"s/^firewall\\.\\([^.]*\\)\\.name='" + ZONE + "'$/\\1/p\" | head -1");
+}
+
+function ensure_zone(name) {
+	let sec = zone_section();
 	if (!length(sec)) {
 		sec = command('uci -q add firewall zone');
 		if (!length(sec)) return false;
@@ -445,8 +458,8 @@ function ensure_zone() {
 	if (!length(command('uci -q get firewall.' + sec + '.masq6')))
 		command('uci -q set firewall.' + sec + '.masq6=1');
 	const nets = command('uci -q get firewall.' + sec + '.network');
-	if (index(' ' + nets + ' ', ' ' + IFACE + ' ') < 0)
-		command('uci -q add_list firewall.' + sec + '.network=' + IFACE);
+	if (index(' ' + nets + ' ', ' ' + name + ' ') < 0)
+		command('uci -q add_list firewall.' + sec + '.network=' + name);
 	command('uci -q commit firewall');
 	return true;
 }
@@ -484,7 +497,7 @@ function iface_apply(req) {
 	if (!length(command('uci -q get ' + i + '.mtu'))) command('uci -q set ' + i + '.mtu=1280');
 	command('uci -q set ' + i + '.auto=1');
 	command('uci -q commit network');
-	const zoned = ensure_zone();
+	const zoned = ensure_zone(IFACE);
 
 	let restarted = false;
 	if (netifd_knows_masque()) {
@@ -541,7 +554,7 @@ function iface_status() {
 		address: addr,
 		error: (st && type(st.errors) == 'array' && length(st.errors)) ? (st.errors[0].code ?? '') : '',
 		handler: netifd_knows_masque(),
-		log: command("logread -e 'masque' 2>/dev/null | tail -n 20"),
+		log: command("logread -e 'masque' 2>/dev/null | grep -v masque2 | tail -n 20"),
 	};
 }
 
@@ -550,6 +563,114 @@ function iface_down() {
 	command('uci -q set network.' + IFACE + '.auto=0');
 	command('uci -q commit network');
 	rpclog('ifaceDown', IFACE);
+	return { ok: true };
+}
+
+// ------------------------------------------------------- second interface ---
+
+function exit_registering() {
+	return file_exists(EXIT_MARK) && pid_alive(EXIT_PIDFILE);
+}
+
+function exit_account() {
+	const a = read_json_file(ACCOUNT2);
+	return a != null && type(a.masque) == 'object' && !!a.masque.id;
+}
+
+function exit_configured() {
+	return command('uci -q get network.' + IFACE2 + '.via') == IFACE;
+}
+
+function exit_apply(req) {
+	const want = trim_or((req.args ?? {}).country, 'auto');
+	if (index(EXIT_COUNTRIES, want) < 0) return { error: 'unknown country: ' + want };
+	if (command('uci -q get network.' + IFACE + '.proto') != 'masque')
+		return { error: 'create the interface ' + IFACE + ' first' };
+	const i = 'network.' + IFACE2;
+	const existed = length(command('uci -q get ' + i)) > 0;
+	if (existed && !exit_configured())
+		return { error: "interface '" + IFACE2 + "' already exists and is not ours" };
+	if (!engine_runs()) return { error: 'engine will not run: ' + BIN };
+	if (!existed) command('uci -q set ' + i + '=interface');
+	command('uci -q set ' + i + '.proto=masque');
+	command('uci -q set ' + i + '.via=' + IFACE);
+	command('uci -q set ' + i + '.account=' + ACCOUNT2);
+	command('uci -q set ' + i + '.exit_country=' + want);
+	if (!length(command('uci -q get ' + i + '.exit_mode'))) command('uci -q set ' + i + '.exit_mode=auto');
+	command('uci -q set ' + i + '.auto=1');
+	command('uci -q commit network');
+	const before = command('uci -q show firewall');
+	ensure_zone(IFACE2);
+	command('ubus call network reload >/dev/null 2>&1');
+	if (command('uci -q show firewall') != before)
+		command('/etc/init.d/firewall reload >/dev/null 2>&1');
+	if (exit_account()) command('ifup ' + IFACE2 + ' >/dev/null 2>&1');
+	else if (!exit_registering()) {
+		ensure_rundir();
+		writefile(EXIT_LOG, '');
+		writefile(EXIT_MARK, '1');
+		spawn(EXIT_SCRIPT + ' >> ' + EXIT_LOG + ' 2>&1', EXIT_PIDFILE);
+	}
+	rpclog('exitApply', want);
+	return { ok: true, created: !existed };
+}
+
+function exit_status() {
+	if (!exit_configured())
+		return { configured: false, interface: IFACE2, base: command('uci -q get network.' + IFACE + '.proto') == 'masque' };
+	const i = 'network.' + IFACE2;
+	let st = null;
+	try { st = json(command('ubus call network.interface.' + IFACE2 + ' status 2>/dev/null')); } catch (e) {}
+	const t = read_json_file(TUN_STATE2) ?? {};
+	return {
+		configured: true,
+		interface: IFACE2,
+		country_want: command('uci -q get ' + i + '.exit_country') || 'auto',
+		mode_want: command('uci -q get ' + i + '.exit_mode') || 'auto',
+		auto: command('uci -q get ' + i + '.auto') != '0',
+		registered: exit_account(),
+		registering: exit_registering(),
+		up: st ? (st.up == true) : false,
+		pending: st ? (st.pending == true) : false,
+		uptime: (st && st.uptime != null) ? st.uptime : 0,
+		error: (st && type(st.errors) == 'array' && length(st.errors)) ? (st.errors[0].code ?? '') : '',
+		link: t.state ?? '',
+		mode: t.mode ?? '',
+		gateway: t.gateway ?? '',
+		reason: t.error ?? '',
+		exit_ip: t.exit_ip ?? '',
+		country: t.country ?? '',
+		node: t.node ?? '',
+		register_log: exit_account() ? '' : tail_text(EXIT_LOG, 2000),
+		log: command("logread -e '" + IFACE2 + "' 2>/dev/null | tail -n 20"),
+	};
+}
+
+function exit_down() {
+	if (!exit_configured()) return { error: 'not configured' };
+	command('uci -q set network.' + IFACE2 + '.auto=0');
+	command('uci -q commit network');
+	command('ifdown ' + IFACE2 + ' >/dev/null 2>&1');
+	rpclog('exitDown', IFACE2);
+	return { ok: true };
+}
+
+function exit_delete() {
+	if (!exit_configured()) return { error: 'not configured' };
+	if (exit_registering()) return { error: 'registration is running' };
+	command('ifdown ' + IFACE2 + ' >/dev/null 2>&1');
+	command('uci -q delete network.' + IFACE2);
+	command('uci -q commit network');
+	const sec = zone_section();
+	if (length(sec)) {
+		command('uci -q del_list firewall.' + sec + '.network=' + IFACE2);
+		command('uci -q commit firewall');
+	}
+	command('ubus call network reload >/dev/null 2>&1');
+	command('/etc/init.d/firewall reload >/dev/null 2>&1');
+	try { unlink(ACCOUNT2); } catch (e) {}
+	try { unlink(EXIT_LOG); } catch (e) {}
+	rpclog('exitDelete', IFACE2);
 	return { ok: true };
 }
 
@@ -564,8 +685,7 @@ function version() {
 // Everything a bug report needs as one text. The account file is not part of it;
 // its secrets are cut out all the same, should a log ever hold one.
 function without_secrets(text) {
-	const a = read_json_file(ACCOUNT) ?? {};
-	const stack = [a];
+	const stack = [read_json_file(ACCOUNT) ?? {}, read_json_file(ACCOUNT2) ?? {}];
 	while (length(stack)) {
 		const o = pop(stack);
 		for (let k in o) {
@@ -609,6 +729,11 @@ function report() {
 		'\n== interface\n' + command('uci -q show network.' + IFACE) + '\n' +
 		(st.configured ? 'up=' + st.up + ' pending=' + st.pending + ' error=' + st.error + ' uptime=' + st.uptime + '\n' : 'not configured\n') +
 		(read_file(TUN_STATE) ?? '') +
+		'\n== second interface\n' + (exit_configured()
+			? command('uci -q show network.' + IFACE2) + '\naccount ' + (exit_account() ? 'registered' : 'none') + '\n' +
+				command('ubus call network.interface.' + IFACE2 + " status 2>/dev/null | grep -E '\"(up|pending|uptime|code)\"'") + '\n' +
+				(read_file(TUN_STATE2) ?? '') + tail_text(EXIT_LOG, 3000)
+			: 'none\n') +
 		'\n== last scan: ' + (res.proto ?? 'none') + ', SNI ' + (res.sni ?? '-') + ', ' + (res.working ?? 0) + ' of ' + (res.probed ?? 0) + '\n' + eps +
 		'\n== system log\n' + command("logread -e masque 2>/dev/null | tail -n 80") + '\n' +
 		'\n== registration\n' + tail_text(REG_LOG, 6000) +
@@ -646,6 +771,10 @@ const methods = {
 	},
 	ifaceStatus: { call: function() { return iface_status(); } },
 	ifaceDown: { call: function() { return iface_down(); } },
+	exitApply: { args: { country: '' }, call: function(req) { return exit_apply(req); } },
+	exitStatus: { call: function() { return exit_status(); } },
+	exitDown: { call: function() { return exit_down(); } },
+	exitDelete: { call: function() { return exit_delete(); } },
 	report: { call: function() { return report(); } },
 };
 

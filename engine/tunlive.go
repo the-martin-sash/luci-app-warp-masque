@@ -13,6 +13,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,13 +48,15 @@ type liveConn struct {
 	src  netip.Addr
 	// arrived holds at most one token: something came in since it was drained.
 	arrived chan struct{}
+	replies chan uint16 // IDs of the probes answered
+	nextID  atomic.Uint32
 	lost    chan error
 }
 
 // newLiveConn starts reading. Packets go to deliver, answers to the probes do
 // not: nobody on this side asked for them.
 func newLiveConn(conn packetConn, src netip.Addr, deliver func([]byte) error) *liveConn {
-	l := &liveConn{conn: conn, src: src, arrived: make(chan struct{}, 1), lost: make(chan error, 1)}
+	l := &liveConn{conn: conn, src: src, arrived: make(chan struct{}, 1), replies: make(chan uint16, 16), lost: make(chan error, 1)}
 	go func() {
 		buf := make([]byte, tunReadBuf)
 		for {
@@ -67,6 +70,12 @@ func newLiveConn(conn packetConn, src netip.Addr, deliver func([]byte) error) *l
 			default:
 			}
 			if isProbeReply(buf[:n], src) {
+				if id, ok := probeReplyID(buf[:n]); ok {
+					select {
+					case l.replies <- id:
+					default:
+					}
+				}
 				continue
 			}
 			if err := deliver(buf[:n]); err != nil {
@@ -106,6 +115,70 @@ func (l *liveConn) answers(ctx context.Context, wait time.Duration) bool {
 		}
 	}
 	return false
+}
+
+// asks sends a question until this very one is answered: after a connection has
+// moved to another line, a late answer over the old one proves nothing.
+func (l *liveConn) asks(ctx context.Context, limit time.Duration) bool {
+	id := uint16(0x1000 + l.nextID.Add(1)%0x1000)
+	end := time.NewTimer(limit)
+	defer end.Stop()
+	again := time.NewTicker(300 * time.Millisecond)
+	defer again.Stop()
+	for i := 0; ; i++ {
+		pkt := probePacket(l.src, probeServers[i%len(probeServers)], id)
+		go func() { _, _ = l.conn.WritePacket(pkt) }()
+	wait:
+		for {
+			select {
+			case got := <-l.replies:
+				if got == id {
+					return true
+				}
+			case <-again.C:
+				break wait
+			case <-end.C:
+				return false
+			case <-ctx.Done():
+				return false
+			}
+		}
+	}
+}
+
+// fits returns the largest size from most down to least that the connection
+// takes whole, 0 for none.
+func (l *liveConn) fits(most, least int) int {
+	for size := most; size >= least; size -= 4 {
+		icmp, err := l.conn.WritePacket(padded(probePacket(l.src, probeServers[0], 1), size))
+		if err != nil {
+			return 0
+		}
+		if len(icmp) == 0 {
+			return size
+		}
+	}
+	return 0
+}
+
+// padded makes an IPv4 packet larger. Its UDP part keeps its own length, so the
+// bytes behind it are of no meaning to the receiver.
+func padded(p []byte, size int) []byte {
+	if len(p) < size {
+		p = append(p, make([]byte, size-len(p))...)
+	}
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	p[10], p[11] = 0, 0
+	binary.BigEndian.PutUint16(p[10:], onesComplement(p[:ipv4HeaderLen], 0))
+	return p
+}
+
+func probeReplyID(p []byte) (uint16, bool) {
+	at := int(p[0]&0x0f)*4 + udpHeaderLen
+	if len(p) < at+2 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(p[at:]), true
 }
 
 // watch returns when the connection is over: closed, silent, or ctx is done.
