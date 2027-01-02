@@ -92,12 +92,21 @@ func aliveGateways(ctx context.Context, linkPath string, list []gateway, target 
 	defer l.Close()
 	stop := context.AfterFunc(ctx, l.Close)
 	defer stop()
-	for range 2 {
+	round := func() error {
 		for _, g := range list {
 			if err := l.send(netip.AddrPortFrom(g.embed(target.Addr()), target.Port()), versionProbe()); err != nil {
-				return nil, false, err
+				return err
 			}
 		}
+		return nil
+	}
+	if err := round(); err != nil {
+		return nil, false, err
+	}
+	// Apart, so that one bad moment does not take all the questions.
+	for _, after := range []time.Duration{500 * time.Millisecond, 1200 * time.Millisecond} {
+		again := time.AfterFunc(after, func() { _ = round() })
+		defer again.Stop()
 	}
 	_ = l.c.SetReadDeadline(time.Now().Add(gatewayWait))
 	up := map[netip.Addr]bool{}

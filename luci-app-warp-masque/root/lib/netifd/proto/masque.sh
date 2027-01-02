@@ -87,7 +87,8 @@ proto_masque_setup() {
 		return 1
 	fi
 	if [ ! -s "$account" ]; then
-		echo "masque: no WARP account at $account - register one on the WARP MASQUE page first"
+		if [ -n "$via" ]; then echo "masque: the account of $config is not registered yet"
+		else echo "masque: no WARP account at $account - register one on the WARP MASQUE page first"; fi
 		proto_notify_error "$config" "NO_ACCOUNT"
 		proto_block_restart "$config"
 		return 1

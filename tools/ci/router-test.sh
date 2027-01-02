@@ -378,8 +378,8 @@ wait_exit() {
 	tail -n 30 /tmp/netifd.log | grep masque2
 	return 1
 }
-# The engine of one interface, by its state file.
-engine_of() { pgrep -f "tunnel-$1.json" | head -n 1; }
+# The engine of one interface, by its device.
+engine_of() { pgrep -f "dev $1 -mtu" | head -n 1; }
 see() { curl -s --interface "$1" --max-time 25 https://www.cloudflare.com/cdn-cgi/trace; }
 check_exit() {
 	label="$1"
@@ -389,9 +389,15 @@ check_exit() {
 	echo "$t2" | grep -q '^warp=on' || fail "$label: masque2 does not come out of WARP"
 	echo "$t1" | grep -q '^warp=on' || fail "$label: masque stopped working"
 	[ -n "$c2" ] && [ "$c1" != "$c2" ] || fail "$label: masque2 comes out in the same country"
-	got=$(curl -s -o /dev/null -w '%{size_download} bytes, %{speed_download} bytes/s' --interface masque2 --max-time 40 'https://speed.cloudflare.com/__down?bytes=5000000')
-	echo "$label: $got"
-	case "$got" in 5000000*) ;; *) fail "$label: 5 MB did not get through masque2" ;; esac
+	# The speed test turns busy addresses away, hence a second source.
+	size=0
+	for url in 'https://speed.cloudflare.com/__down?bytes=5000000' https://proof.ovh.net/files/10Mb.dat; do
+		got=$(curl -s -o /dev/null -w '%{size_download} bytes, HTTP %{http_code}, %{speed_download} bytes/s' --interface masque2 --max-time 40 "$url")
+		echo "$label: $got"
+		size=${got%% *}
+		[ "$size" -ge 1000000 ] && break
+	done
+	[ "$size" -ge 1000000 ] || fail "$label: no large download through masque2"
 }
 
 step "the second interface: not there until asked for"
@@ -415,7 +421,6 @@ grep -E '"(mode|gateway|exit_ip|country|node|up)"' /tmp/exit.json
 check_exit "masque2 auto"
 uci show firewall | grep -q "network='masque' 'masque2'" || { uci show firewall; fail "masque2 is not in the zone"; }
 cmp -s /etc/warp-masque.json /etc/warp-masque2.json && fail "masque2 shares the account"
-ping -c 1 -W 3 -s 1252 -M do -I masque2 1.1.1.1 2>&1 | tail -n 2
 
 for mode in quick slow; do
 	step "masque2: only the $mode way"
@@ -433,14 +438,35 @@ done
 [ "$(engine_of masque)" = "$one" ] || fail "masque2 made the first tunnel restart"
 
 step "masque2: a country of our choice stays chosen"
+uci set network.masque2.exit_mode=auto
+uci commit network
 ubus call $OBJ exitApply '{"country":"GB"}' >/dev/null
 sleep 3
 wait_exit connected 150 || fail "masque2 GB: no connection"
 [ "$(xval gateway)" = GB ] || fail "masque2 GB: it took $(xval gateway)"
 check_exit "masque2 GB"
 
+# Public gateways come and go: printed, not counted.
+for c in NL DE US; do
+	step "for the record: $c"
+	ubus call $OBJ exitApply "{\"country\":\"$c\"}" >/dev/null
+	sleep 3
+	if wait_exit connected 60; then echo "$c: $(xval mode), sites see $(see masque2 | sed -n 's/^loc=//p')"
+	else echo "$c: no way out now"; fi
+done
+ubus call $OBJ exitApply '{"country":"GB"}' >/dev/null
+sleep 3
+wait_exit connected 150 || fail "masque2 GB again: no connection"
+
 step "the first tunnel goes: masque2 waits and comes back"
 ifdown masque
+# The quick way has left the first tunnel and lives on without it.
+if [ "$(xval mode)" = quick ]; then
+	sleep 30
+	xs
+	[ "$(xval link)" = connected ] && see masque2 | grep -q '^warp=on' || fail "quick masque2 broke together with masque"
+	ifup masque2
+fi
 wait_exit waiting 150 || fail "masque2 does not wait for the first tunnel"
 see masque2 | grep '^ip=' && fail "masque2 lets traffic out without a tunnel"
 ifup masque
